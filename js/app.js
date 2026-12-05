@@ -51,9 +51,23 @@ function homeIdle() {
     <div class="muted small" style="margin-top:8px">Odometer ${v.odometer ? num(v.odometer, 0) : '<span class="warn">not set</span>'} · Cost per mile ${v.cpm ? money(v.cpm) : '<span class="warn">not set</span>'}</div></div>
   <div class="grid2" style="margin:12px 0"><button class="primary big" data-act="start" data-p="spark">Spark</button><button class="primary big" data-act="start" data-p="amazon">Amazon block</button></div>
   <div class="grid2"><button data-act="start" data-p="uber">Uber Eats</button><button data-act="start" data-p="dd">DoorDash</button></div>
-  <div class="grid2" style="margin-top:10px"><button class="ghost" data-act="missed">Log missed / cancelled</button><button class="ghost" data-act="past">Add past shift</button></div>
+  <div class="grid2" style="margin-top:10px"><button class="ghost" data-act="schedule">+ Schedule a shift</button><button class="ghost" data-act="missed">Log missed / cancelled</button></div>
+  <div style="margin-top:10px"><button class="ghost" data-act="past" style="width:100%">Add past shift</button></div>
+  ${upcomingHtml()}
   ${t.n ? `<h2>Today so far</h2><div class="grid3">${kpi('Gross', money(t.pay))}${kpi('Net', money(t.net), netCls(t.net))}${kpi('Hours', num(t.hours))}</div>` : ''}
   <p class="muted small" style="margin-top:24px">Last backup: ${lb ? new Date(lb).toLocaleDateString() : 'never'}</p>`;
+}
+
+function upcomingHtml() {
+  const up = S.shifts.filter(s => s.status === 'scheduled').sort((a, b) => a.startTs - b.startTs);
+  if (!up.length) return '';
+  const now = Date.now();
+  return `<h2>Upcoming</h2><div class="card list">${up.map(s => {
+    const over = now > s.startTs + Math.max(n(s.schedHrs), 1) * 36e5;
+    return `<div class="item"><div class="main" data-act="schedEdit" data-id="${s.id}"><div class="t">${fmtDay(C.ymd(s.startTs))} · ${fmtTime(s.startTs)} ${pill(s.platform)}${over ? ' <span class="pill warnp">what happened?</span>' : ''}</div>
+      <div class="s">${s.station ? esc(s.station) + ' · ' : ''}${s.schedHrs ? s.schedHrs + ' hr' : ''}${s.expectedPay ? ' · ' + money(s.expectedPay) : ''}${veh(s.vehicleId) ? ' · ' + esc(veh(s.vehicleId).name) : ''}</div></div>
+      ${over ? `<button class="sm" data-act="schedResolve" data-id="${s.id}">Update</button>` : `<button class="primary sm" data-act="schedStart" data-id="${s.id}">Start</button><button class="ghost sm" data-act="schedResolve" data-id="${s.id}">Missed</button>`}</div>`;
+  }).join('')}</div>`;
 }
 
 function homeActive(s) {
@@ -97,18 +111,19 @@ function orderPanel(o) {
 }
 
 // ---- starting / ending shifts
-function startSheet(p) {
-  const v = veh(S.settings.activeVehicle);
+function startSheet(p, ex) {
+  const v = veh(ex ? ex.vehicleId : S.settings.activeVehicle) || veh(S.settings.activeVehicle);
   const fields = [
     { k: 'vehicleId', label: 'Vehicle', t: 'select', opts: vehOpts() },
     { k: 'startOdo', label: 'Start odometer', t: 'number', hint: '(from the dash)' },
     { k: 'startTs', label: 'Start time', t: 'dt' },
   ];
   if (p === 'amazon') fields.push({ k: 'station', label: 'Station / warehouse', t: 'list', opts: S.settings.stations }, { k: 'schedHrs', label: 'Block hours', t: 'number' }, { k: 'expectedPay', label: 'Block pay', t: 'number' });
-  formSheet({ title: `Start ${C.PLATFORMS[p]}`, saveLabel: 'Start', fields, vals: { vehicleId: v.id, startOdo: v.odometer, startTs: Date.now(), schedHrs: p === 'amazon' ? 4 : null },
+  formSheet({ title: `Start ${C.PLATFORMS[p]}`, saveLabel: 'Start', fields, vals: { vehicleId: v.id, startOdo: v.odometer, startTs: Date.now(), schedHrs: ex ? ex.schedHrs : (p === 'amazon' ? 4 : null), station: ex?.station, expectedPay: ex?.expectedPay },
     onSave: async o => {
       const vv = veh(o.vehicleId); S.settings.activeVehicle = vv.id; await saveSettings();
-      await put('shifts', { platform: p, vehicleId: vv.id, startTs: o.startTs || Date.now(), date: C.ymd(o.startTs || Date.now()), startOdo: o.startOdo, status: 'completed', active: true, station: o.station || '', schedHrs: o.schedHrs, expectedPay: o.expectedPay });
+      const rec = { platform: p, vehicleId: vv.id, startTs: o.startTs || Date.now(), date: C.ymd(o.startTs || Date.now()), startOdo: o.startOdo, status: 'completed', active: true, station: o.station || '', schedHrs: o.schedHrs, expectedPay: o.expectedPay };
+      await put('shifts', ex ? Object.assign(ex, rec, { schedTs: ex.startTs }) : rec);
     }, after: render });
 }
 
@@ -209,6 +224,28 @@ function editOrder(o) {
     onDelete: async () => del('orders', o.id), after: render });
 }
 
+// ---- scheduled shifts
+function scheduleSheet(s, preset) {
+  const lastA = [...S.shifts].filter(x => x.platform === 'amazon' && n(x.pay) > 0).sort((a, b) => (b.startTs || 0) - (a.startTs || 0))[0];
+  const when = new Date(); when.setDate(when.getDate() + 1); when.setHours(6, 0, 0, 0);
+  const vals = s ? { ...s } : { platform: 'amazon', vehicleId: S.settings.activeVehicle, startTs: when.getTime(), schedHrs: lastA?.schedHrs || 4, expectedPay: lastA ? (lastA.expectedPay || lastA.pay) : null, station: lastA?.station || '', ...preset };
+  formSheet({ title: s ? 'Edit scheduled shift' : 'Schedule a shift', saveLabel: s ? 'Save' : 'Save', vals,
+    fields: [{ k: 'platform', label: 'Platform', t: 'select', opts: Object.entries(C.PLATFORMS) }, { k: 'startTs', label: 'Starts', t: 'dt', req: true }, { k: 'schedHrs', label: 'Hours', t: 'number' },
+      { k: 'expectedPay', label: 'Block pay / expected pay', t: 'number' }, { k: 'station', label: 'Station / warehouse', t: 'list', opts: S.settings.stations }, { k: 'vehicleId', label: 'Vehicle', t: 'select', opts: vehOpts() }, { k: 'notes', label: 'Notes', t: 'text' }],
+    onSave: async o => { const rec = Object.assign(s || { active: false }, o, { status: 'scheduled', date: C.ymd(o.startTs) }); await put('shifts', rec); },
+    onDelete: s ? async () => del('shifts', s.id) : null, after: render, another: s ? null : () => { const l = S.shifts[S.shifts.length - 1]; scheduleSheet(null, { platform: l.platform, station: l.station, expectedPay: l.expectedPay, schedHrs: l.schedHrs, vehicleId: l.vehicleId, startTs: l.startTs + 864e5 }); render(); } });
+}
+function resolveSheet(s) {
+  formSheet({ title: 'What happened?', saveLabel: 'Save', vals: { status: s.platform === 'amazon' ? 'amz_cancel_paid' : 'cancel_me', expectedPay: s.expectedPay, notes: s.notes },
+    note: `${fmtDay(C.ymd(s.startTs))} · ${fmtTime(s.startTs)} ${esc(C.PLATFORMS[s.platform])}${s.station ? ' · ' + esc(s.station) : ''}`,
+    fields: [{ k: 'status', label: 'Outcome', t: 'select', opts: [['cancel_me', 'I cancelled'], ['missed', 'I missed it'], ['amz_cancel_paid', 'Amazon cancelled — paid (under 24 hrs)'], ['amz_cancel_unpaid', 'Amazon cancelled — unpaid'], ['completed', 'I worked it (enter details)']] },
+      { k: 'expectedPay', label: 'Pay (what it would have paid)', t: 'number' }, { k: 'notes', label: 'Reason', t: 'text' }],
+    onSave: async o => {
+      if (o.status === 'completed') { Object.assign(s, { expectedPay: o.expectedPay, notes: o.notes }); await put('shifts', s); return; }
+      Object.assign(s, o, { active: false, unreviewed: false }); if (o.status === 'amz_cancel_paid') s.pay = o.expectedPay; await put('shifts', s);
+    }, after: () => { render(); } });
+}
+
 // ---- manual / missed shifts
 function shiftFields(missed) {
   if (missed) return [
@@ -261,14 +298,14 @@ function viewHistory() {
   return `<h1>History</h1><div class="seg">${seg.map(([k, l]) => `<button data-act="histF" data-k="${k === 'uber' ? 'uber' : k}" class="${f === k ? 'on' : ''}">${l}</button>`).join('')}</div>
   <div class="card list">${rows.length ? rows.map(m => `<div class="item" data-act="shiftOpen" data-id="${m.s.id}"><div class="main"><div class="t">${fmtDay(m.date)} ${pill(m.s.platform)}${m.s.active ? ' <span class="pill warnp">active</span>' : ''}${m.status !== 'completed' ? ` <span class="pill ${m.isLost ? 'badp' : 'warnp'}">${esc(C.STATUS[m.status])}</span>` : ''}${m.s.unreviewed ? ' <span class="pill warnp">review</span>' : ''}</div>
     <div class="s">${esc(m.v?.name || '')} · ${num(m.hours)} h · ${num(m.miles, 0)} mi${m.orders.length ? ` · ${m.orders.length} trips` : ''}</div></div>
-    <div class="right"><div class="t">${m.isLost ? (m.s.unreviewed || !m.lost ? '<span class="muted">–</span>' : '<span class="bad">-' + money(m.lost) + '</span>') : money(m.pay)}</div>${m.done ? `<div class="s ${netCls(m.net)}">net ${money(m.net)}</div>` : ''}</div></div>`).join('') : '<div class="muted">Nothing here yet.</div>'}</div>
+    <div class="right"><div class="t">${m.status === 'scheduled' ? `<span class="muted">${m.s.expectedPay ? money(m.s.expectedPay) : ''}</span>` : m.isLost ? (m.s.unreviewed || !m.lost ? '<span class="muted">–</span>' : '<span class="bad">-' + money(m.lost) + '</span>') : money(m.pay)}</div>${m.done ? `<div class="s ${netCls(m.net)}">net ${money(m.net)}</div>` : ''}</div></div>`).join('') : '<div class="muted">Nothing here yet.</div>'}</div>
   ${total > rows.length ? `<button class="ghost" style="width:100%" data-act="histMore">Show more (${total - rows.length})</button>` : ''}`;
 }
 
 // ---------- STATS ----------
 function viewStats() {
   const D = C.derive(); const f = { ...ST.rangeFor(ui.range), platform: ui.plat, vehicleId: ui.veh };
-  const sh = ST.filterShifts(D, f); const od = ST.filterOrders(D, f);
+  const shAll = ST.filterShifts(D, f); const sh = shAll; const od = ST.filterOrders(D, f);
   const sel = (k, opts) => `<select data-change="stat_${k}" style="min-height:40px;padding:8px">${opts.map(([v, l]) => `<option value="${esc(v)}" ${String(ui[k]) === String(v) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
   const tabs = [['overview', 'Overview'], ['orders', 'Spark trips'], ['times', 'Best times'], ['missed', 'Missed pay'], ['vehicles', 'Vehicles']];
   let body = '';
@@ -298,7 +335,8 @@ function viewStats() {
       <h2>Shopping time vs items</h2>${itemTable(ST.itemBuckets(od))}`;
     }
   } else if (ui.stat === 'times') {
-    body = `<h2>Net per hour by day</h2>${bars(ST.groupShifts(sh, m => C.parseYmd(m.date).getDay(), k => ST.DAYS[k]).sort((a, b) => a.key - b.key).map(x => ({ label: x.label, n: x.n, v: x.netHr })), hr)}
+    const sh = shAll.filter(m => m.s.platform !== 'amazon' && m.s.platform !== 'other');
+    body = `<p class="muted small">Amazon blocks and other income are left out here — they pay by the block, so time of day doesn't change much. This is for Spark, Uber Eats and DoorDash.</p><h2>Net per hour by day</h2>${bars(ST.groupShifts(sh, m => C.parseYmd(m.date).getDay(), k => ST.DAYS[k]).sort((a, b) => a.key - b.key).map(x => ({ label: x.label, n: x.n, v: x.netHr })), hr)}
     <h2>Net per hour by start time</h2>${bars(ST.groupShifts(sh.filter(m => m.s.startTs), m => new Date(m.s.startTs).getHours(), ST.hourLabel).sort((a, b) => a.key - b.key).map(x => ({ label: x.label, n: x.n, v: x.netHr })), hr, { empty: 'Needs shifts with a start time.' })}
     <h2>Net per shift by platform</h2>${bars(ST.groupShifts(sh, m => m.s.platform, k => C.PLATFORMS[k]).map(x => ({ label: x.label, n: x.n, v: x.perShift })), v => money(v, 0))}`;
   } else if (ui.stat === 'missed') {
@@ -427,7 +465,9 @@ async function runExport(k) {
 // ---------- events ----------
 const A = {
   tab: d => { tab = d.k; render(); window.scrollTo(0, 0); },
-  start: d => startSheet(d.p), missed: () => shiftSheet(null, true), past: () => shiftSheet(null, false),
+  start: d => startSheet(d.p), schedule: () => scheduleSheet(null), schedEdit: d => scheduleSheet(S.shifts.find(s => s.id === d.id)),
+  schedStart: d => { const s = S.shifts.find(x => x.id === d.id); startSheet(s.platform, s); },
+  schedResolve: d => resolveSheet(S.shifts.find(x => x.id === d.id)), missed: () => shiftSheet(null, true), past: () => shiftSheet(null, false),
   endShift: () => endSheet(activeShift()),
   discardShift: () => infoSheet('<h2>Discard this shift?</h2><p class="muted">The shift and its trips are removed.</p>', [{ label: 'Discard', cls: 'danger', run: async () => { const s = activeShift(); for (const o of S.orders.filter(x => x.shiftId === s.id)) await del('orders', o.id); await del('shifts', s.id); closeSheet(); render(); } }]),
   newOrder: newOrderSheet, orderNext,

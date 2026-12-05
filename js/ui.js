@@ -45,15 +45,22 @@ export function readForm(root, fields) {
   }
   return o;
 }
-export function formSheet({ title, fields, vals = {}, onSave, onDelete, saveLabel = 'Save', note, after, top = '', mount }) {
+export function formSheet({ title, fields, vals = {}, onSave, onDelete, saveLabel = 'Save', note, after, top = '', mount, another }) {
   openSheet(`<h2>${esc(title)}</h2>${note ? `<p class="muted small">${note}</p>` : ''}${top}<form id="frm" onsubmit="return false">${fields.map(f => fld(f, vals)).join('')}</form>
-    <div class="row" style="margin-top:18px">${onDelete ? '<button class="danger" id="fDel">Delete</button>' : ''}<span class="grow"></span><button class="ghost" id="fCancel">Cancel</button><button class="primary" id="fSave">${esc(saveLabel)}</button></div>`, root => {
+    <div class="row" style="margin-top:18px">${onDelete ? '<button class="danger" id="fDel">Delete</button>' : ''}<span class="grow"></span><button class="ghost" id="fCancel">Cancel</button>${another ? '<button class="ghost" id="fAnother">Save + add another</button>' : ''}<button class="primary" id="fSave">${esc(saveLabel)}</button></div>`, root => {
     root.querySelector('#fCancel').onclick = closeSheet; if (mount) mount(root);
     root.querySelector('#fSave').onclick = async () => {
       const o = readForm(root, fields);
       for (const f of fields) if (f.req && (o[f.k] == null || o[f.k] === '')) { toast(`${f.label} is required`); return; }
       try { await onSave(o); } catch (e) { toast(e.message || 'Could not save'); return; }
       closeSheet(); after && after();
+    };
+    const an = root.querySelector('#fAnother');
+    if (an) an.onclick = async () => {
+      const o = readForm(root, fields);
+      for (const f of fields) if (f.req && (o[f.k] == null || o[f.k] === '')) { toast(`${f.label} is required`); return; }
+      try { await onSave(o); } catch (e) { toast(e.message || 'Could not save'); return; }
+      closeSheet(); another();
     };
     if (onDelete) { const d = root.querySelector('#fDel'); let armed = false; d.onclick = async () => { if (!armed) { armed = true; d.textContent = 'Tap again to delete'; return; } await onDelete(); closeSheet(); after && after(); }; }
   });

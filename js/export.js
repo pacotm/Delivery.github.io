@@ -25,7 +25,7 @@ export function rangeOf(year) {
 }
 function data(range) {
   const D = C.derive(); const f = { from: range.from, to: range.to };
-  const shifts = ST.filterShifts(D, f).sort((a, b) => a.date.localeCompare(b.date) || (a.s.startTs || 0) - (b.s.startTs || 0));
+  const shifts = ST.filterShifts(D, f).filter(m => m.status !== 'scheduled').sort((a, b) => a.date.localeCompare(b.date) || (a.s.startTs || 0) - (b.s.startTs || 0));
   const orders = ST.filterOrders(D, f);
   return { D, shifts, orders, f };
 }
