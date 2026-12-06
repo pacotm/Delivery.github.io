@@ -271,8 +271,10 @@ function shiftSheet(s, missed) {
   const vals = s ? { ...s } : missed ? { platform: 'amazon', status: 'cancel_me', startTs: Date.now() } : { date: C.ymd(Date.now()), platform: 'spark', vehicleId: S.settings.activeVehicle, status: 'completed' };
   formSheet({ title: isNew ? (missed ? 'Missed / cancelled shift' : 'Add past shift') : 'Edit shift', fields: shiftFields(missed && isNew), vals,
     onSave: async o => {
+      const oldVeh = s && s.vehicleId;
       const rec = Object.assign(s || { active: false }, o); rec.unreviewed = false;
-      if (missed && isNew) { rec.vehicleId = S.settings.activeVehicle; rec.date = C.ymd(rec.startTs); if (rec.status === 'amz_cancel_paid') rec.pay = rec.expectedPay; }
+      if (oldVeh && rec.vehicleId !== oldVeh) delete rec.cpmUsed; // imported rate belongs to the old vehicle
+      if (missed && isNew) { rec.vehicleId = rec.vehicleId || S.settings.activeVehicle; rec.date = C.ymd(rec.startTs); if (rec.status === 'amz_cancel_paid') rec.pay = rec.expectedPay; }
       if (!rec.date) rec.date = C.ymd(rec.startTs || Date.now());
       await put('shifts', rec); if (rec.status === 'completed') await bump(veh(rec.vehicleId), rec.endOdo);
     },
@@ -426,7 +428,7 @@ function viewMore() {
   return `<h1>More</h1>
   <div class="card"><h3>Export</h3><label class="f">Period<select data-change="exYear">${[...years, 'all'].map(y => `<option value="${y}" ${ui.exYear === y ? 'selected' : ''}>${y === 'all' ? 'All dates' : y}</option>`).join('')}</select></label>
     ${canShare ? `<label class="chk"><input type="checkbox" data-change="share" ${ui.share ? 'checked' : ''}> Use the share sheet (send straight to Proton Drive)</label>` : ''}
-    <div class="grid2" style="margin-top:12px"><button data-act="ex" data-k="xlsx">Excel</button><button data-act="ex" data-k="pdf">PDF report</button><button data-act="ex" data-k="mileage">Mileage log (CSV)</button><button data-act="ex" data-k="income">Income (CSV)</button></div></div>
+    <div class="grid2" style="margin-top:12px"><button data-act="ex" data-k="xlsx">Excel</button><button data-act="ex" data-k="pdf">PDF report</button><button data-act="ex" data-k="mileage_qb">Mileage for QuickBooks (CSV)</button><button data-act="ex" data-k="mileage_miq">Mileage, MileIQ format (CSV)</button><button data-act="ex" data-k="mileage">Mileage log, detailed (CSV)</button><button data-act="ex" data-k="income">Income (CSV)</button></div></div>
   <div class="card"><h3>Backup &amp; restore</h3><div class="muted small">Your data lives only on this phone. A backup file holds everything.</div>
     <div class="grid2" style="margin-top:10px"><button data-act="backup">Back up now</button><button data-act="restoreFile">Restore / import file</button></div><input type="file" id="restoreInput" accept=".json,application/json" hidden>
     <div class="muted small" style="margin-top:8px">Last backup: ${S.settings.lastBackup ? new Date(S.settings.lastBackup).toLocaleString() : 'never'}</div></div>

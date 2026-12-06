@@ -73,6 +73,7 @@ function tables(range) {
   return { D, shifts, summary, shiftRows, orderRows, mileage, fuel, tanksX, expenses, missed, income };
 }
 
+const qcsv = rows => { if (!rows.length) return ''; const k = Object.keys(rows[0]); const q = v => { v = String(v ?? ''); return /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v; }; return [k.join(','), ...rows.map(r => k.map(c => q(r[c])).join(','))].join('\r\n') + '\r\n'; };
 const csv = rows => { if (!rows.length) return ''; const k = Object.keys(rows[0]); const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`; return [k.map(q).join(','), ...rows.map(r => k.map(c => q(r[c])).join(','))].join('\r\n'); };
 
 export async function exportXlsx(range, share) {
@@ -89,8 +90,18 @@ export async function exportXlsx(range, share) {
 }
 export async function exportCsv(kind, range, share) {
   const t = tables(range);
-  const text = kind === 'income' ? csv(t.income) : csv(t.mileage.map(({ 'Odometer-based': _, ...r }) => r));
-  return deliver(new Blob([text], { type: 'text/csv' }), `${kind === 'income' ? 'Income' : 'Mileage-Log'}-${range.label}.csv`.replace(/\s+/g, '-'), share);
+  const mdy = d => { const [y, m, dd] = String(d).split('-'); return `${m}/${dd}/${y}`; };
+  const place = 'Colorado Springs, CO';
+  let text, name;
+  if (kind === 'income') { text = csv(t.income); name = 'Income'; }
+  else if (kind === 'mileage_qb') { // QuickBooks trip-log layout (matches its own "Download trips" file)
+    text = qcsv(t.mileage.map(r => ({ Date: mdy(r.Date), Type: 'Business', 'Trip Purpose': r.Purpose, Vehicle: r.Vehicle, 'Start Address': place, 'End Address': place, Distance: r.Miles, Deduction: 0, 'Logging Method': 'Manual' })));
+    name = 'QuickBooks-Mileage';
+  } else if (kind === 'mileage_miq') { // MileIQ / QBSE import layout
+    text = qcsv(t.mileage.map(r => ({ START_DATE: mdy(r.Date), END_DATE: mdy(r.Date), CATEGORY: 'Business', START: place, STOP: place, MILES: r.Miles, MILES_VALUE: '', PARKING: '', TOLLS: '', TOTAL: '', VEHICLE: r.Vehicle, PURPOSE: r.Purpose, NOTES: '' })));
+    name = 'MileIQ-Format-Mileage';
+  } else { text = csv(t.mileage.map(({ 'Odometer-based': _, ...r }) => r)); name = 'Mileage-Log'; }
+  return deliver(new Blob([text], { type: 'text/csv' }), `${name}-${range.label}.csv`.replace(/\s+/g, '-'), share);
 }
 export async function exportPdf(range, share) {
   const t = tables(range); const { jsPDF } = window.jspdf; const doc = new jsPDF({ unit: 'pt', format: 'letter' });

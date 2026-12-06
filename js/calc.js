@@ -103,7 +103,8 @@ export function derive() {
 
     const idleHrs = done ? n(s.idleHrs) + sum(orders, o => n(o.idleMin)) / 60 : 0;
     const price = priceFor(s.vehicleId, s.endTs || s.startTs || now);
-    const cpmUse = has(s.cpmUsed) ? +s.cpmUsed : v ? n(v.cpm) : 0;
+    const cpmOk = has(s.cpmUsed) && (s.cpmVeh || 'veh-taurus') === s.vehicleId; // imported rate only applies to the vehicle it was set for
+    const cpmUse = cpmOk ? +s.cpmUsed : v ? n(v.cpm) : 0;
     const cost = v && done ? miles * cpmUse + idleHrs * (n(v.idleBurn) * price + n(v.idleWear)) : 0;
 
     let gallons = 0, tankId = null, mpgUsed = null;
@@ -115,7 +116,7 @@ export function derive() {
     const date = s.date || ymd(s.startTs || now);
     const deadhead = done ? n(s.deadheadMiles) : 0;
     const m = { s, v, status, orders, pay, hours, miles, odoMiles, deadhead, tankId, mpgUsed, idleHrs, price, cost, net: pay - cost, gallons, gasCost: gallons * price, date,
-      lost: LOST.has(status) && !s.unreviewed ? n(s.expectedPay) : 0, isLost: LOST.has(status), paidCancel, done, cpmMissing: !!v && !n(v.cpm) && !has(s.cpmUsed) };
+      lost: LOST.has(status) && !s.unreviewed ? n(s.expectedPay) : 0, isLost: LOST.has(status), paidCancel, done, cpmMissing: !!v && !n(v.cpm) && !cpmOk };
 
     // per-order rows: scale estimated miles to the shift's odometer miles when we have it
     const scale = odoMiles != null && estMiles > 0 ? odoMiles / estMiles : 1;
@@ -127,7 +128,7 @@ export function derive() {
       const t = orderTimes(o);
       const om = has(o.miles) ? +o.miles : exactMiles != null ? exactMiles : (o.status === 'cancelled' ? 0 : n(o.estMiles) * scale);
       const idle = n(o.idleMin) / 60;
-      const oc = v ? om * (has(s.cpmUsed) ? +s.cpmUsed : n(v.cpm)) + idle * (n(v.idleBurn) * price + n(v.idleWear)) : 0;
+      const oc = v ? om * ((has(s.cpmUsed) && (s.cpmVeh || 'veh-taurus') === s.vehicleId) ? +s.cpmUsed : n(v.cpm)) + idle * (n(v.idleBurn) * price + n(v.idleWear)) : 0;
       const p = pById[o.placeId];
       const op = orderPay(o);
       const minutes = t.total ?? (has(o.estMins) ? +o.estMins : null);
