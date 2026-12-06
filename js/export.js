@@ -21,6 +21,7 @@ export async function deliver(blob, name, share) {
 
 export function rangeOf(year) {
   if (year === 'all') return { from: null, to: null, label: 'All dates' };
+  if (/^\d{4}-\d{2}$/.test(year)) { const [yy, mm] = year.split('-').map(Number); return { from: new Date(yy, mm - 1, 1).getTime(), to: new Date(yy, mm, 0, 23, 59, 59).getTime(), label: year }; }
   const y = +year; return { from: new Date(y, 0, 1).getTime(), to: new Date(y, 11, 31, 23, 59, 59).getTime(), label: String(y) };
 }
 function data(range) {

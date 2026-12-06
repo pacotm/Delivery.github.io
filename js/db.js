@@ -71,6 +71,7 @@ export async function restore(data, { merge = false } = {}) {
     }
   }
   if (data.settings && !merge) { S.settings = { ...DEFAULT_SETTINGS, ...data.settings }; await saveSettings(); }
+  if (data.settings && merge && data.settings.customPlatforms) { const have = new Set((S.settings.customPlatforms || []).map(p => p.id)); S.settings.customPlatforms = [...(S.settings.customPlatforms || []), ...data.settings.customPlatforms.filter(p => !have.has(p.id))]; await saveSettings(); }
   if (!S.vehicles.length) await seedVehicles();
   if (!S.vehicles.some(v => v.id === S.settings.activeVehicle)) { S.settings.activeVehicle = S.vehicles[0].id; await saveSettings(); }
 }

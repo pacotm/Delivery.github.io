@@ -2,6 +2,7 @@
 import { S } from './db.js';
 
 export const PLATFORMS = { spark: 'Spark', amazon: 'Amazon Flex', uber: 'Uber Eats', dd: 'DoorDash', other: 'Other' };
+export function syncPlatforms() { for (const p of (S.settings && S.settings.customPlatforms) || []) PLATFORMS[p.id] = p.name; }
 export const STATUS = {
   scheduled: 'Scheduled', completed: 'Completed', cancel_me: 'Cancelled by me', missed: 'Missed',
   amz_cancel_paid: 'Amazon cancelled (paid)', amz_cancel_unpaid: 'Amazon cancelled (unpaid)',

@@ -1,4 +1,4 @@
-import { S, init, put, del, restore, saveSettings, status, snapshot } from './db.js';
+import { S, init, put, del, restore, saveSettings, status, snapshot, uid } from './db.js';
 import * as C from './calc.js';
 import * as ST from './stats.js';
 import * as EX from './export.js';
@@ -25,6 +25,7 @@ const hr = v => (v == null ? '–' : money(v) + '/hr');
 // ---------- shell ----------
 const TABS = [['home', '🚗', 'Today'], ['history', '📋', 'History'], ['stats', '📊', 'Stats'], ['vehicles', '⛽', 'Vehicles'], ['more', '⚙️', 'More']];
 function render() {
+  C.syncPlatforms();
   const b = $('#banner'); b.hidden = !status.memoryOnly;
   if (status.memoryOnly) b.textContent = 'Preview mode: this page cannot save data. Install the app to keep your entries.';
   $('#nav').innerHTML = TABS.map(([k, i, l]) => `<button data-act="tab" data-k="${k}" class="${tab === k ? 'on' : ''}"><b>${i}</b>${l}</button>`).join('');
@@ -51,6 +52,7 @@ function homeIdle() {
     <div class="muted small" style="margin-top:8px">Odometer ${v.odometer ? num(v.odometer, 0) : '<span class="warn">not set</span>'} · Cost per mile ${v.cpm ? money(v.cpm) : '<span class="warn">not set</span>'}</div></div>
   <div class="grid2" style="margin:12px 0"><button class="primary big" data-act="start" data-p="spark">Spark</button><button class="primary big" data-act="start" data-p="amazon">Amazon block</button></div>
   <div class="grid2"><button data-act="start" data-p="uber">Uber Eats</button><button data-act="start" data-p="dd">DoorDash</button></div>
+  ${(S.settings.customPlatforms || []).length ? `<div class="grid2" style="margin-top:10px">${S.settings.customPlatforms.map(p => `<button data-act="start" data-p="${esc(p.id)}">${esc(p.name)}</button>`).join('')}</div>` : ''}
   <div class="grid2" style="margin-top:10px"><button class="ghost" data-act="schedule">+ Schedule a shift</button><button class="ghost" data-act="missed">Log missed / cancelled</button></div>
   <div style="margin-top:10px"><button class="ghost" data-act="past" style="width:100%">Add past shift</button></div>
   ${upcomingHtml()}
@@ -181,6 +183,7 @@ function newOrderSheet() {
       await put('orders', { ...o, shiftId: s.id, status: 'active', phase: 'toStore', arriveTs: o.arriveTs || Date.now(), idleMin: 0 });
     }, after: render });
 }
+const ocrTop = () => `<button type="button" id="ocrBtn" class="ghost" style="width:100%;margin-top:6px">📷 Fill from a Spark offer screenshot</button><input type="file" id="ocrFile" accept="image/*" hidden><div id="ocrMsg" class="muted small" style="margin-top:6px"></div>`;
 function ocrMount(root) {
   const btn = root.querySelector('#ocrBtn'), inp = root.querySelector('#ocrFile'), msg = root.querySelector('#ocrMsg');
   btn.onclick = () => inp.click();
@@ -219,21 +222,73 @@ function finishSheet(o) {
     }, after: render });
 }
 function editOrder(o) {
-  formSheet({ title: 'Edit trip', fields: orderFields(true), vals: { ...o, placeId: o.placeId || '' },
+  formSheet({ title: 'Edit trip', fields: orderFields(true), top: ocrTop(), mount: ocrMount, vals: { ...o, placeId: o.placeId || '' },
     onSave: async v => { await resolvePlace(v); if (v.status === 'completed' && !v.doneTs) v.doneTs = Date.now(); if (v.status !== 'active') { v.phase = 'done'; v.idleSince = null; } Object.assign(o, v); await put('orders', o); },
     onDelete: async () => del('orders', o.id), after: render });
+}
+
+// ---- past trips (added to a finished shift)
+function addPastTrip(s) {
+  formSheet({ title: 'Add past trip', saveLabel: 'Save trip', note: 'For a trip you already finished. Times are optional.', fields: orderFields(true), top: ocrTop(), mount: ocrMount, vals: { type: 'shopping', status: 'completed', placeId: '' },
+    onSave: async o => { await resolvePlace(o); await put('orders', { ...o, shiftId: s.id, phase: 'done', status: o.status === 'active' ? 'completed' : o.status }); },
+    after: () => { render(); shiftDetail(s.id); } });
+}
+function batchTrips(s) {
+  const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'image/*'; inp.multiple = true;
+  inp.onchange = async () => {
+    const files = [...inp.files]; if (!files.length) return;
+    infoSheet(`<h2>Reading screenshots</h2><div id="bMsg" class="muted">Starting…</div>`, []);
+    const msg = $('#bMsg'); let added = 0, skipped = 0, check = 0; const failed = [];
+    for (let i = 0; i < files.length; i++) {
+      try {
+        const o = OCR.parseOffer(await OCR.readImage(files[i], p => (msg.textContent = `Screenshot ${i + 1} of ${files.length}… ${Math.round(p * 100)}%`)));
+        if (o.base == null && o.total == null) { failed.push(i + 1); continue; }
+        if (o.tripNo && S.orders.some(x => x.shiftId === s.id && String(x.tripNo) === String(o.tripNo))) { skipped++; continue; }
+        if (!o.checks) check++;
+        await put('orders', { type: 'shopping', shiftId: s.id, phase: 'done', status: 'completed', base: o.base, promo: o.promo ?? 0, tipEst: o.tipEst ?? 0, estMiles: o.estMiles, estMins: o.estMins, stops: o.stops, tripNo: o.tripNo || '', placeId: '', notes: o.chain ? `Read from screenshot (${o.chain}) — add store #` : 'Read from screenshot' });
+        added++;
+      } catch (e) { failed.push(i + 1); }
+    }
+    render(); infoSheet(`<h2>Screenshots done</h2><p>Added ${added} trip${added === 1 ? '' : 's'}.${skipped ? ` Skipped ${skipped} already on this shift.` : ''}${failed.length ? ` Could not read screenshot${failed.length > 1 ? 's' : ''} ${failed.join(', ')}.` : ''}</p>
+      <p class="muted small">Open each trip to choose its store and check the miles${check ? `. ${check} of them had pay lines that did not add up to the offer total, so check those numbers closely` : ''}.</p>`, [{ label: 'Open shift', cls: 'primary', run: () => { closeSheet(); shiftDetail(s.id); } }]);
+  };
+  inp.click();
 }
 
 // ---- scheduled shifts
 function scheduleSheet(s, preset) {
   const lastA = [...S.shifts].filter(x => x.platform === 'amazon' && n(x.pay) > 0).sort((a, b) => (b.startTs || 0) - (a.startTs || 0))[0];
   const when = new Date(); when.setDate(when.getDate() + 1); when.setHours(6, 0, 0, 0);
-  const vals = s ? { ...s } : { platform: 'amazon', vehicleId: S.settings.activeVehicle, startTs: when.getTime(), schedHrs: lastA?.schedHrs || 4, expectedPay: lastA ? (lastA.expectedPay || lastA.pay) : null, station: lastA?.station || '', ...preset };
-  formSheet({ title: s ? 'Edit scheduled shift' : 'Schedule a shift', saveLabel: s ? 'Save' : 'Save', vals,
-    fields: [{ k: 'platform', label: 'Platform', t: 'select', opts: Object.entries(C.PLATFORMS) }, { k: 'startTs', label: 'Starts', t: 'dt', req: true }, { k: 'schedHrs', label: 'Hours', t: 'number' },
-      { k: 'expectedPay', label: 'Block pay / expected pay', t: 'number' }, { k: 'station', label: 'Station / warehouse', t: 'list', opts: S.settings.stations }, { k: 'vehicleId', label: 'Vehicle', t: 'select', opts: vehOpts() }, { k: 'notes', label: 'Notes', t: 'text' }],
-    onSave: async o => { const rec = Object.assign(s || { active: false }, o, { status: 'scheduled', date: C.ymd(o.startTs) }); await put('shifts', rec); },
-    onDelete: s ? async () => del('shifts', s.id) : null, after: render, another: s ? null : () => { const l = S.shifts[S.shifts.length - 1]; scheduleSheet(null, { platform: l.platform, station: l.station, expectedPay: l.expectedPay, schedHrs: l.schedHrs, vehicleId: l.vehicleId, startTs: l.startTs + 864e5 }); render(); } });
+  const vals = s ? { ...s, applyFuture: 'one' } : { platform: 'amazon', vehicleId: S.settings.activeVehicle, startTs: when.getTime(), schedHrs: lastA?.schedHrs || 4, expectedPay: lastA ? (lastA.expectedPay || lastA.pay) : null, station: lastA?.station || '', repeat: 'none', repeatWeeks: 4, ...preset };
+  const fields = [{ k: 'platform', label: 'Platform', t: 'select', opts: Object.entries(C.PLATFORMS) }, { k: 'startTs', label: 'Starts', t: 'dt', req: true }, { k: 'schedHrs', label: 'Hours', t: 'number' },
+    { k: 'expectedPay', label: 'Block pay / expected pay', t: 'number' }, { k: 'station', label: 'Station / warehouse / store', t: 'list', opts: stationOpts() }, { k: 'vehicleId', label: 'Vehicle', t: 'select', opts: vehOpts() }, { k: 'notes', label: 'Notes', t: 'text' }];
+  const series = s && s.recurId ? S.shifts.filter(x => x.recurId === s.recurId && x.status === 'scheduled' && x.startTs > s.startTs) : [];
+  if (!s) fields.push({ sep: 'Repeat' }, { k: 'repeat', label: 'Repeat', t: 'select', opts: [['none', 'Does not repeat'], ['daily', 'Every day'], ['weekdays', 'Weekdays (Mon–Fri)'], ['weekly', 'Weekly, same weekday']] }, { k: 'repeatWeeks', label: 'Schedule ahead (weeks)', t: 'number', hint: '(creates the shifts now; you can edit or delete any one)' });
+  else if (series.length) fields.push({ sep: 'Repeating shift' }, { k: 'applyFuture', label: `Apply to`, t: 'select', opts: [['one', 'This shift only'], ['future', `This and the ${series.length} later ones in the series`]], hint: '(also used by Delete)' });
+  let lastBase = null;
+  formSheet({ title: s ? 'Edit scheduled shift' : 'Schedule a shift', saveLabel: 'Save', vals, fields,
+    onSave: async o => {
+      const { repeat, repeatWeeks, applyFuture, ...core } = o;
+      const rec = Object.assign(s || { active: false }, core, { status: 'scheduled', date: C.ymd(o.startTs) });
+      if (!s && repeat && repeat !== 'none') rec.recurId = uid();
+      await put('shifts', rec); lastBase = rec;
+      if (s && applyFuture === 'future') {
+        const t0 = new Date(o.startTs);
+        for (const x of series) { const d = new Date(x.startTs); d.setHours(t0.getHours(), t0.getMinutes(), 0, 0); Object.assign(x, { platform: o.platform, schedHrs: o.schedHrs, expectedPay: o.expectedPay, station: o.station, vehicleId: o.vehicleId, startTs: d.getTime(), date: C.ymd(d.getTime()) }); await put('shifts', x); }
+      }
+      if (!s && repeat && repeat !== 'none') {
+        const weeks = Math.min(26, Math.max(1, Math.round(n(repeatWeeks) || 4))); const start = new Date(o.startTs); let made = 0;
+        for (let k = 1; k <= weeks * 7 && made < 150; k++) {
+          const d = new Date(start); d.setDate(start.getDate() + k); const dow = d.getDay();
+          if (repeat === 'weekdays' && (dow === 0 || dow === 6)) continue; if (repeat === 'weekly' && dow !== start.getDay()) continue;
+          const ts = d.getTime(); if (S.shifts.some(x => x.platform === o.platform && x.startTs === ts)) continue;
+          await put('shifts', { ...core, startTs: ts, date: C.ymd(ts), status: 'scheduled', active: false, recurId: rec.recurId }); made++;
+        }
+        toast(`Scheduled ${made + 1} shifts`);
+      }
+    },
+    onDelete: s ? async () => { const fut = document.querySelector('#frm [name="applyFuture"]'); if (fut && fut.value === 'future') for (const x of series) await del('shifts', x.id); await del('shifts', s.id); } : null,
+    after: render, another: s ? null : () => scheduleSheet(null, { platform: lastBase.platform, station: lastBase.station, expectedPay: lastBase.expectedPay, schedHrs: lastBase.schedHrs, vehicleId: lastBase.vehicleId, startTs: lastBase.startTs + 864e5 }) });
 }
 function resolveSheet(s) {
   formSheet({ title: 'What happened?', saveLabel: 'Save', vals: { status: s.platform === 'amazon' ? 'amz_cancel_paid' : 'cancel_me', expectedPay: s.expectedPay, notes: s.notes },
@@ -247,13 +302,14 @@ function resolveSheet(s) {
 }
 
 // ---- manual / missed shifts
+const stationOpts = () => [...new Set([...S.settings.stations, ...S.places.map(p => p.label)])];
 function shiftFields(missed) {
   if (missed) return [
-    { k: 'platform', label: 'Platform', t: 'select', opts: Object.entries(C.PLATFORMS) },
+    { k: 'platform', label: 'Platform', t: 'select', opts: Object.entries(C.PLATFORMS) }, { k: 'vehicleId', label: 'Vehicle', t: 'select', opts: vehOpts() },
     { k: 'status', label: 'What happened', t: 'select', opts: [['cancel_me', 'I cancelled'], ['missed', 'I missed it'], ['amz_cancel_paid', 'Amazon cancelled — paid (under 24 hrs)'], ['amz_cancel_unpaid', 'Amazon cancelled — unpaid']] },
     { k: 'startTs', label: 'Scheduled start', t: 'dt', req: true }, { k: 'schedHrs', label: 'Scheduled hours', t: 'number' },
     { k: 'expectedPay', label: 'Expected pay', t: 'number', hint: '(what the shift would have paid)' },
-    { k: 'station', label: 'Station / zone', t: 'list', opts: [...S.settings.stations, ...S.settings.zones] }, { k: 'notes', label: 'Reason', t: 'area', rows: 2 }];
+    { k: 'station', label: 'Station / store / zone', t: 'list', opts: [...stationOpts(), ...S.settings.zones] }, { k: 'notes', label: 'Reason', t: 'area', rows: 2 }];
   return [
     { k: 'date', label: 'Date', t: 'date', req: true }, { k: 'platform', label: 'Platform', t: 'select', opts: Object.entries(C.PLATFORMS) },
     { k: 'vehicleId', label: 'Vehicle', t: 'select', opts: vehOpts() }, { k: 'status', label: 'Status', t: 'select', opts: Object.entries(C.STATUS) },
@@ -262,13 +318,13 @@ function shiftFields(missed) {
     { sep: 'Pay', hint: 'For Spark shifts with logged trips, pay comes from the trips.' },
     { k: 'pay', label: 'Pay / fares', t: 'number' }, { k: 'tips', label: 'Tips', t: 'number' }, { k: 'promo', label: 'Promotions / extra', t: 'number' }, { k: 'ordersCount', label: 'Number of orders', t: 'number' },
     { sep: 'If no start/end times or odometer' }, { k: 'hours', label: 'Hours worked', t: 'number' }, { k: 'miles', label: 'Miles', t: 'number' },
-    { sep: 'Details' }, { k: 'station', label: 'Station / warehouse', t: 'list', opts: S.settings.stations }, { k: 'zone', label: 'Area', t: 'list', opts: S.settings.zones },
+    { sep: 'Details' }, { k: 'station', label: 'Station / warehouse / store', t: 'list', opts: stationOpts() }, { k: 'zone', label: 'Area', t: 'list', opts: S.settings.zones },
     { k: 'schedHrs', label: 'Scheduled hours', t: 'number' }, { k: 'expectedPay', label: 'Expected / block pay', t: 'number' }, { k: 'stops', label: 'Stops', t: 'number' }, { k: 'packages', label: 'Packages', t: 'number' },
     { k: 'deadheadMiles', label: 'Deadhead miles (included in tracked miles)', t: 'number' }, { k: 'idleHrs', label: 'Idle hours', t: 'number' }, { k: 'startGal', label: 'Gallons at start (computer)', t: 'number' }, { k: 'endGal', label: 'Gallons at end (computer)', t: 'number' }, { k: 'notes', label: 'Notes', t: 'area', rows: 2 }];
 }
 function shiftSheet(s, missed) {
   const isNew = !s;
-  const vals = s ? { ...s } : missed ? { platform: 'amazon', status: 'cancel_me', startTs: Date.now() } : { date: C.ymd(Date.now()), platform: 'spark', vehicleId: S.settings.activeVehicle, status: 'completed' };
+  const vals = s ? { ...s } : missed ? { platform: 'amazon', status: 'cancel_me', startTs: Date.now(), vehicleId: S.settings.activeVehicle } : { date: C.ymd(Date.now()), platform: 'spark', vehicleId: S.settings.activeVehicle, status: 'completed' };
   formSheet({ title: isNew ? (missed ? 'Missed / cancelled shift' : 'Add past shift') : 'Edit shift', fields: shiftFields(missed && isNew), vals,
     onSave: async o => {
       const oldVeh = s && s.vehicleId;
@@ -288,15 +344,17 @@ function shiftDetail(id) {
     ${m.cpmMissing && m.done ? '<p class="warn small">This vehicle has no cost per mile yet, so vehicle cost shows $0.</p>' : ''}
     ${m.isLost ? `<p class="small bad">Pay lost: ${money(m.lost)}</p>` : ''}${s.notes ? `<p class="small">${esc(s.notes)}</p>` : ''}
     ${m.orders.length ? `<h3 style="margin-top:14px">Trips</h3><div class="list">${m.orders.map(x => orderItem(x, D)).join('')}</div>` : ''}`,
-    [{ label: 'Edit shift', cls: 'primary', run: () => { closeSheet(); shiftSheet(s, false); } }]);
+    [{ label: 'Edit shift', cls: 'primary', run: () => { closeSheet(); shiftSheet(s, false); } }, ...(m.done && s.platform === 'spark' ? [{ label: '+ Trip', run: () => { closeSheet(); addPastTrip(s); } }, { label: '📷 Trips from screenshots', run: () => { closeSheet(); batchTrips(s); } }] : [])]);
 }
 
 // ---------- HISTORY ----------
 function viewHistory() {
   const D = C.derive(); const f = ui.hist;
-  let rows = D.shifts.filter(m => f === 'all' || (f === 'missed' ? (m.isLost || m.paidCancel) : f === 'uber' ? (m.s.platform === 'uber' || m.s.platform === 'dd') : m.s.platform === f));
+  const core = ['spark', 'amazon', 'uber', 'dd'];
+  let rows = f === 'scheduled' ? D.shifts.filter(m => m.status === 'scheduled').sort((a, b) => (a.s.startTs || 0) - (b.s.startTs || 0))
+    : D.shifts.filter(m => m.status !== 'scheduled' && (f === 'all' || (f === 'missed' ? (m.isLost || m.paidCancel) : f === 'uber' ? (m.s.platform === 'uber' || m.s.platform === 'dd') : f === 'other' ? !core.includes(m.s.platform) : m.s.platform === f)));
   const total = rows.length; rows = rows.slice(0, ui.histN);
-  const seg = [['all', 'All'], ['spark', 'Spark'], ['amazon', 'Amazon'], ['uber', 'Uber/DD'], ['missed', 'Missed']];
+  const seg = [['all', 'All'], ['spark', 'Spark'], ['amazon', 'Amazon'], ['uber', 'Uber/DD'], ['other', 'Other'], ['missed', 'Missed'], ['scheduled', 'Scheduled']];
   return `<h1>History</h1><div class="seg">${seg.map(([k, l]) => `<button data-act="histF" data-k="${k === 'uber' ? 'uber' : k}" class="${f === k ? 'on' : ''}">${l}</button>`).join('')}</div>
   <div class="card list">${rows.length ? rows.map(m => `<div class="item" data-act="shiftOpen" data-id="${m.s.id}"><div class="main"><div class="t">${fmtDay(m.date)} ${pill(m.s.platform)}${m.s.active ? ' <span class="pill warnp">active</span>' : ''}${m.status !== 'completed' ? ` <span class="pill ${m.isLost ? 'badp' : 'warnp'}">${esc(C.STATUS[m.status])}</span>` : ''}${m.s.unreviewed ? ' <span class="pill warnp">review</span>' : ''}</div>
     <div class="s">${esc(m.v?.name || '')} · ${num(m.hours)} h · ${num(m.miles, 0)} mi${m.orders.length ? ` · ${m.orders.length} trips` : ''}</div></div>
@@ -425,14 +483,16 @@ function expSheet(e) {
 function viewMore() {
   const years = [...new Set(S.shifts.map(s => (s.date || '').slice(0, 4)).filter(Boolean))].sort().reverse(); if (!years.includes(ui.exYear) && ui.exYear !== 'all') years.unshift(ui.exYear);
   const canShare = !!navigator.canShare;
+  const mset = new Set(S.shifts.map(s => (s.date || '').slice(0, 7)).filter(x => /^\d{4}-\d{2}$/.test(x))); if (/^\d{4}-\d{2}$/.test(ui.exYear)) mset.add(ui.exYear);
+  const months = [...mset].sort().reverse().map(v => [v, new Date(+v.slice(0, 4), +v.slice(5) - 1, 1).toLocaleString('en-US', { month: 'long', year: 'numeric' })]);
   return `<h1>More</h1>
-  <div class="card"><h3>Export</h3><label class="f">Period<select data-change="exYear">${[...years, 'all'].map(y => `<option value="${y}" ${ui.exYear === y ? 'selected' : ''}>${y === 'all' ? 'All dates' : y}</option>`).join('')}</select></label>
+  <div class="card"><h3>Export</h3><label class="f">Period<select data-change="exYear"><optgroup label="Months">${months.map(([v, l]) => `<option value="${v}" ${ui.exYear === v ? 'selected' : ''}>${l}</option>`).join('')}</optgroup><optgroup label="Years">${[...years, 'all'].map(y => `<option value="${y}" ${ui.exYear === y ? 'selected' : ''}>${y === 'all' ? 'All dates' : y}</option>`).join('')}</optgroup></select></label>
     ${canShare ? `<label class="chk"><input type="checkbox" data-change="share" ${ui.share ? 'checked' : ''}> Use the share sheet (send straight to Proton Drive)</label>` : ''}
     <div class="grid2" style="margin-top:12px"><button data-act="ex" data-k="xlsx">Excel</button><button data-act="ex" data-k="pdf">PDF report</button><button data-act="ex" data-k="mileage_qb">Mileage for QuickBooks (CSV)</button><button data-act="ex" data-k="mileage_miq">Mileage, MileIQ format (CSV)</button><button data-act="ex" data-k="mileage">Mileage log, detailed (CSV)</button><button data-act="ex" data-k="income">Income (CSV)</button></div></div>
   <div class="card"><h3>Backup &amp; restore</h3><div class="muted small">Your data lives only on this phone. A backup file holds everything.</div>
     <div class="grid2" style="margin-top:10px"><button data-act="backup">Back up now</button><button data-act="restoreFile">Restore / import file</button></div><input type="file" id="restoreInput" accept=".json,application/json" hidden>
     <div class="muted small" style="margin-top:8px">Last backup: ${S.settings.lastBackup ? new Date(S.settings.lastBackup).toLocaleString() : 'never'}</div></div>
-  <div class="card"><h3>Settings</h3><div class="grid2"><button data-act="settings">Rates &amp; options</button><button data-act="lists">Zones &amp; stations</button><button data-act="places">Stores</button>${installEvt ? '<button class="primary" data-act="install">Install app</button>' : ''}</div></div>
+  <div class="card"><h3>Settings</h3><div class="grid2"><button data-act="settings">Rates &amp; options</button><button data-act="lists">Zones &amp; stations</button><button data-act="places">Stores</button><button data-act="sources">Income sources</button>${installEvt ? '<button class="primary" data-act="install">Install app</button>' : ''}</div></div>
   <div class="card muted small"><b>Storage:</b> ${status.memoryOnly ? 'not saving (preview)' : status.persistent ? 'saved on this device, protected from automatic clearing' : 'saved on this device'}. ${S.shifts.length} shifts, ${S.orders.length} trips, ${S.fills.length} fill-ups.</div>`;
 }
 function settingsSheet() {
@@ -445,11 +505,41 @@ function listsSheet() {
     fields: [{ k: 'zones', label: 'Zones', t: 'area', rows: 7 }, { k: 'stations', label: 'Amazon stations', t: 'area', rows: 5 }],
     onSave: async o => { S.settings.zones = o.zones.split('\n').map(x => x.trim()).filter(Boolean); S.settings.stations = o.stations.split('\n').map(x => x.trim()).filter(Boolean); await saveSettings(); }, after: render });
 }
+function sourcesSheet() {
+  const cur = S.settings.customPlatforms || [];
+  formSheet({ title: 'Income sources', vals: { names: cur.map(p => p.name).join('\n') }, note: 'Built in: Spark, Amazon Flex, Uber Eats, DoorDash, Other. Add any other app or income source here, one per line. It then appears on Today, in History, Stats and exports. A source with logged shifts cannot be removed.',
+    fields: [{ k: 'names', label: 'Your own sources', t: 'area', rows: 5, ph: 'Instacart\nGrubHub\nCash jobs' }],
+    onSave: async o => {
+      const lines = [...new Set(o.names.split('\n').map(x => x.trim()).filter(Boolean))]; const out = [];
+      for (const nm of lines) { const ex = cur.find(p => p.name.toLowerCase() === nm.toLowerCase()); out.push(ex || { id: 'x_' + (nm.toLowerCase().replace(/[^a-z0-9]+/g, '') || 'src') + '_' + Math.random().toString(36).slice(2, 5), name: nm }); }
+      for (const p of cur) if (!out.some(x => x.id === p.id) && S.shifts.some(s => s.platform === p.id)) out.push(p);
+      S.settings.customPlatforms = out; await saveSettings(); C.syncPlatforms();
+    }, after: render });
+}
+function addStoreSheet() {
+  formSheet({ title: 'Add store', vals: {}, fields: [{ k: 'label', label: 'Name and number', t: 'text', req: true, ph: 'e.g. Walmart #5132', hint: '(or Sams Club #6219)' }, { k: 'zone', label: 'Zone', t: 'list', opts: S.settings.zones }],
+    onSave: async o => { if (S.places.some(p => p.label.toLowerCase() === o.label.toLowerCase())) throw new Error('That store is already in the list'); await put('places', { label: o.label, zone: o.zone || '', uses: 0 }); if (o.zone && !S.settings.zones.includes(o.zone)) { S.settings.zones.push(o.zone); await saveSettings(); } }, after: placesSheet });
+}
+function importStoresSheet() {
+  formSheet({ title: 'Import stores', vals: {}, note: 'Paste or type one store per line. Add a zone after a comma or tab, e.g. <i>Walmart #5132, Northgate</i>. Stores already in the list are skipped.',
+    fields: [{ k: 'text', label: 'Stores', t: 'area', rows: 10, req: true, ph: 'Walmart #5132, Northgate\nSams Club #6219, Powers' }],
+    onSave: async o => {
+      let added = 0;
+      for (const line of o.text.split('\n')) {
+        const [label, zone] = line.split(/\t|,(?=[^,]*$)/).map(x => (x || '').trim()); if (!label) continue;
+        if (S.places.some(p => p.label.toLowerCase() === label.toLowerCase())) continue;
+        await put('places', { label, zone: zone || '', uses: 0 }); added++;
+        if (zone && !S.settings.zones.includes(zone)) S.settings.zones.push(zone);
+      }
+      await saveSettings(); toast(`Added ${added} stores`);
+    }, after: placesSheet });
+}
 function placesSheet() {
-  infoSheet(`<h2>Stores</h2><div class="list">${[...S.places].sort((a, b) => a.label.localeCompare(b.label)).map(p => `<div class="item" data-place="${p.id}"><div class="main"><div class="t">${esc(p.label)}</div><div class="s">${esc(p.zone || 'no zone')} · ${p.uses || 0} trips</div></div><span class="muted">Edit</span></div>`).join('') || '<div class="muted">Stores are added when you log a trip.</div>'}</div>`, []);
+  infoSheet(`<h2>Stores</h2><div class="list">${[...S.places].sort((a, b) => a.label.localeCompare(b.label)).map(p => `<div class="item" data-place="${p.id}"><div class="main"><div class="t">${esc(p.label)}</div><div class="s">${esc(p.zone || 'no zone')} · ${p.uses || 0} trips</div></div><span class="muted">Edit</span></div>`).join('') || '<div class="muted">No stores yet. Add them here or when you log a trip.</div>'}</div>`,
+    [{ label: '+ Add store', cls: 'primary', run: () => { closeSheet(); addStoreSheet(); } }, { label: 'Import list', run: () => { closeSheet(); importStoresSheet(); } }]);
   $('#sheetRoot').querySelectorAll('[data-place]').forEach(el => (el.onclick = () => { const p = S.places.find(x => x.id === el.dataset.place); closeSheet();
     formSheet({ title: 'Edit store', vals: p, fields: [{ k: 'label', label: 'Name and number', t: 'text', req: true }, { k: 'zone', label: 'Zone', t: 'list', opts: S.settings.zones }], onSave: async o => put('places', Object.assign(p, o)),
-      onDelete: !S.orders.some(x => x.placeId === p.id) ? async () => del('places', p.id) : null, after: render }); }));
+      onDelete: !S.orders.some(x => x.placeId === p.id) ? async () => del('places', p.id) : null, after: placesSheet }); }));
 }
 async function doRestore(file) {
   try {
@@ -481,7 +571,7 @@ const A = {
   statTab: d => { ui.stat = d.k; render(); },
   vehEdit: d => vehSheet(veh(d.id)), vehAdd: () => vehSheet(null), fillAdd: () => fillSheet(null), tankOpen: d => tankSheet(d.id), expAdd: () => expSheet(null), expEdit: d => expSheet(S.expenses.find(e => e.id === d.id)),
   ex: d => runExport(d.k), backup: async () => { const r = await EX.exportBackup(ui.share && !!navigator.canShare); if (r !== 'cancelled') { toast('Backup saved'); render(); } },
-  restoreFile: () => $('#restoreInput').click(), settings: settingsSheet, lists: listsSheet, places: placesSheet,
+  restoreFile: () => $('#restoreInput').click(), settings: settingsSheet, lists: listsSheet, places: placesSheet, sources: sourcesSheet,
   install: async () => { if (installEvt) { installEvt.prompt(); installEvt = null; render(); } },
 };
 document.addEventListener('click', e => { const el = e.target.closest('[data-act]'); if (el && A[el.dataset.act]) { e.preventDefault(); A[el.dataset.act](el.dataset); } });
@@ -495,6 +585,6 @@ window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); instal
 
 (async () => {
   await init(); render();
-  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => {});
   window.__app = { S, C, ST, EX, render }; // handy for debugging
 })();
