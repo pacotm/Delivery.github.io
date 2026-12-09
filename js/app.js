@@ -3,11 +3,11 @@ import * as C from './calc.js';
 import * as ST from './stats.js';
 import * as EX from './export.js';
 import * as OCR from './ocr.js';
-import { $, esc, toast, openSheet, closeSheet, formSheet, infoSheet, kpi, bars } from './ui.js';
+import { $, esc, toast, openSheet, closeSheet, formSheet, infoSheet, kpi, bars, sheetOpen } from './ui.js';
 const { money, num, dur, n, has } = C;
 
 let tab = 'home';
-const ui = { stat: 'overview', range: '30', plat: '', veh: '', hist: 'all', histN: 40, exYear: String(new Date().getFullYear()), share: true };
+const ui = { sort: 'date', stat: 'overview', range: '30', plat: '', veh: '', hist: 'all', histN: 40, exYear: String(new Date().getFullYear()), share: true };
 let installEvt = null;
 
 // ---------- helpers ----------
@@ -53,13 +53,44 @@ function homeIdle() {
   <div class="grid2" style="margin:12px 0"><button class="primary big" data-act="start" data-p="spark">Spark</button><button class="primary big" data-act="start" data-p="amazon">Amazon block</button></div>
   <div class="grid2"><button data-act="start" data-p="uber">Uber Eats</button><button data-act="start" data-p="dd">DoorDash</button></div>
   ${(S.settings.customPlatforms || []).length ? `<div class="grid2" style="margin-top:10px">${S.settings.customPlatforms.map(p => `<button data-act="start" data-p="${esc(p.id)}">${esc(p.name)}</button>`).join('')}</div>` : ''}
-  <div class="grid2" style="margin-top:10px"><button class="ghost" data-act="schedule">+ Schedule a shift</button><button class="ghost" data-act="missed">Log missed / cancelled</button></div>
-  <div style="margin-top:10px"><button class="ghost" data-act="past" style="width:100%">Add past shift</button></div>
+  <div class="grid2" style="margin-top:10px"><button class="ghost" data-act="schedule">+ Schedule a shift</button><button class="ghost" data-act="past">Add past shift</button></div>
+  ${todayHtml(D)}
   ${upcomingHtml()}
-  ${t.n ? `<h2>Today so far</h2><div class="grid3">${kpi('Gross', money(t.pay))}${kpi('Net', money(t.net), netCls(t.net))}${kpi('Hours', num(t.hours))}</div>` : ''}
   <p class="muted small" style="margin-top:24px">Last backup: ${lb ? new Date(lb).toLocaleDateString() : 'never'}</p>`;
 }
 
+// ---- goals: day goal (explicit, else sum of the day's shift goals); week goal stored per week
+const mondayOf = ymd => { const d = C.parseYmd(ymd); const k = (d.getDay() + 6) % 7; d.setDate(d.getDate() - k); return C.ymd(d.getTime()); };
+const weekEnd = wk => { const d = C.parseYmd(wk); d.setDate(d.getDate() + 6); return C.ymd(d.getTime()); };
+const weekGoal = wk => { const s = S.settings; if (s.weekGoals && has(s.weekGoals[wk])) return +s.weekGoals[wk]; const h = (s.weekGoalHist || []).filter(x => x.from <= wk).sort((p, q) => (p.from < q.from ? -1 : 1)); return h.length ? +h[h.length - 1].amt : null; };
+const dayGoal = day => { const s = S.settings; if (s.dayGoals && has(s.dayGoals[day])) return +s.dayGoals[day]; const g = C.sum(S.shifts.filter(x => x.date === day && x.status !== 'missed' && x.status !== 'cancel_me'), x => n(x.goal)); return g || null; };
+function progress(label, earned, goal) {
+  const pct = goal ? Math.min(100, Math.round(earned / goal * 100)) : 0;
+  return `<div style="margin:8px 0"><div class="row between small"><span>${label}</span><span>${money(earned)}${goal ? ` of ${money(goal)}` : ' <span class="muted">· no goal set</span>'}</span></div>${goal ? `<div style="height:8px;border-radius:6px;background:var(--card2,#1e2f33);overflow:hidden"><div style="width:${pct}%;height:100%;background:var(--accent,#3ecfb5)"></div></div>` : ''}</div>`;
+}
+function todayHtml(D) {
+  const today = C.ymd(Date.now()), wk = mondayOf(today);
+  const dayRows = D.shifts.filter(m => m.date === today && m.status !== 'scheduled'); const t = ST.totals(dayRows);
+  const wkEarn = C.sum(D.shifts.filter(m => m.status !== 'scheduled' && m.date >= wk && m.date <= weekEnd(wk)), m => m.pay);
+  return `<h2>Today</h2><div class="card" data-act="goals" style="cursor:pointer">
+    ${t.n ? `<div class="grid3">${kpi('Gross', money(t.pay))}${kpi('Net', money(t.net), netCls(t.net))}${kpi('Hours', num(t.hours))}</div>` : '<div class="muted small">Nothing worked yet today.</div>'}
+    ${progress('Today', t.pay, dayGoal(today))}${progress('This week', wkEarn, weekGoal(wk))}<div class="muted small">Tap to set goals</div></div>`;
+}
+function goalsSheet() {
+  const today = C.ymd(Date.now()), wk = mondayOf(today); const s = S.settings;
+  formSheet({ title: 'Goals', vals: { dayGoal: has(s.dayGoals?.[today]) ? s.dayGoals[today] : '', weekGoal: weekGoal(wk), applyWeek: 'later' },
+    note: 'Today\'s goal left blank = the total of the goals on today\'s shifts. Past weeks keep the goal they had.',
+    fields: [{ k: 'dayGoal', label: 'Goal for today', t: 'number' }, { k: 'weekGoal', label: 'Weekly goal', t: 'number', hint: '(week starts Monday)' },
+      { k: 'applyWeek', label: 'Apply weekly goal to', t: 'select', opts: [['later', 'This week and later weeks'], ['this', 'This week only']] }],
+    onSave: async o => {
+      s.dayGoals = s.dayGoals || {}; if (has(o.dayGoal)) s.dayGoals[today] = +o.dayGoal; else delete s.dayGoals[today];
+      if (has(o.weekGoal)) {
+        if (o.applyWeek === 'this') { s.weekGoals = s.weekGoals || {}; s.weekGoals[wk] = +o.weekGoal; }
+        else { s.weekGoalHist = (s.weekGoalHist || []).filter(x => x.from !== wk); s.weekGoalHist.push({ from: wk, amt: +o.weekGoal }); if (s.weekGoals) delete s.weekGoals[wk]; }
+      }
+      await saveSettings();
+    }, after: render });
+}
 function upcomingHtml() {
   const up = S.shifts.filter(s => s.status === 'scheduled').sort((a, b) => a.startTs - b.startTs);
   if (!up.length) return '';
@@ -67,24 +98,33 @@ function upcomingHtml() {
   return `<h2>Upcoming</h2><div class="card list">${up.map(s => {
     const over = now > s.startTs + Math.max(n(s.schedHrs), 1) * 36e5;
     return `<div class="item"><div class="main" data-act="schedEdit" data-id="${s.id}"><div class="t">${fmtDay(C.ymd(s.startTs))} · ${fmtTime(s.startTs)} ${pill(s.platform)}${over ? ' <span class="pill warnp">what happened?</span>' : ''}</div>
-      <div class="s">${s.station ? esc(s.station) + ' · ' : ''}${s.schedHrs ? s.schedHrs + ' hr' : ''}${s.expectedPay ? ' · ' + money(s.expectedPay) : ''}${veh(s.vehicleId) ? ' · ' + esc(veh(s.vehicleId).name) : ''}</div></div>
+      <div class="s">${s.station ? esc(s.station) + ' · ' : ''}${s.schedHrs ? s.schedHrs + ' hr' : ''}${s.expectedPay ? ' · ' + money(s.expectedPay) : ''}${s.goal ? ' · goal ' + money(s.goal) : ''}${veh(s.vehicleId) ? ' · ' + esc(veh(s.vehicleId).name) : ''}</div></div>
       ${over ? `<button class="sm" data-act="schedResolve" data-id="${s.id}">Update</button>` : `<button class="primary sm" data-act="schedStart" data-id="${s.id}">Start</button><button class="ghost sm" data-act="schedResolve" data-id="${s.id}">Missed</button>`}</div>`;
   }).join('')}</div>`;
 }
 
+const fmtClock = ms => { const s = Math.max(0, Math.floor(ms / 1000)), h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return (h ? `${h}:${String(m).padStart(2, '0')}` : `${m}`) + ':' + String(s % 60).padStart(2, '0'); };
 function homeActive(s) {
   const D = C.derive(); const m = D.shifts.find(x => x.s.id === s.id); const v = veh(s.vehicleId); const o = activeOrder();
-  const spark = s.platform === 'spark';
+  const spark = s.platform === 'spark'; const paused = !!s.pauseTs;
   let body = '';
   if (spark) {
-    body = (o && o.shiftId === s.id ? orderPanel(o) : `<button class="primary big" data-act="newOrder" style="margin:12px 0">+ New trip</button>`)
+    body = (o && o.shiftId === s.id ? orderPanel(o) : paused ? '<div class="card muted small">Paused. Resume to log more trips.</div>' : `<button class="primary big" data-act="newOrder" style="margin:12px 0">+ New trip</button>`)
       + (m.orders.filter(x => x.status !== 'active').length ? `<h2>This shift</h2><div class="list card">${m.orders.filter(x => x.status !== 'active').map(x => orderItem(x, D)).join('')}</div>` : '');
   } else {
-    body = `<div class="card muted small">${s.station ? `Station ${esc(s.station)} · ` : ''}${s.schedHrs ? `${s.schedHrs} hr block · ` : ''}${s.expectedPay ? `Expected ${money(s.expectedPay)}` : 'Enter pay when you finish.'}</div>`;
+    const loading = s.loadStartTs && !s.loadEndTs;
+    body = `<div class="card muted small">${s.station ? `Station ${esc(s.station)} · ` : ''}${s.schedHrs ? `${s.schedHrs} hr block · ` : ''}${s.expectedPay ? `Expected ${money(s.expectedPay)}` : 'Enter pay when you finish.'}</div>`
+      + (s.platform === 'amazon' && !paused ? `<div class="card">${loading ? `<div class="muted small" style="text-align:center">Loading packages</div><div class="timer" data-since="${s.loadStartTs}">0:00</div><button class="primary big" data-act="loadDone">Done loading — start delivering</button>`
+        : s.loadEndTs ? `<div class="muted small">Loaded in ${num(s.loadMin, 0)} min</div>` : `<button class="ghost" style="width:100%" data-act="loadStart">Start loading at the station</button>`}</div>` : '');
   }
+  const today = C.ymd(Date.now()); const t = ST.totals(D.shifts.filter(x => x.date === today && x.status !== 'scheduled'));
+  const elapsed = (paused ? s.pauseTs : Date.now()) - s.startTs - n(s.pausedMs);
   return `<h1>${pill(s.platform)} ${esc(v?.name || '')}</h1>
-  <div class="card"><div class="muted small">Started ${fmtTime(s.startTs)}</div><div class="timer" data-since="${s.startTs}">0:00</div>
-    <div class="grid3">${kpi('Earned', money(m.pay))}${kpi(spark ? 'Trips' : 'Start odo', spark ? m.orders.length : num(s.startOdo || 0, 0))}${kpi('Est. miles', num(m.miles, 0))}</div></div>
+  <div class="card"><div class="muted small">Started ${fmtTime(s.startTs)}${n(s.pausedMs) || paused ? ` · paused ${num((n(s.pausedMs) + (paused ? Date.now() - s.pauseTs : 0)) / 6e4, 0)} min` : ''}</div>
+    ${paused ? `<div class="timer">${fmtClock(elapsed)}</div><div class="warn small" style="text-align:center">Clock paused</div>` : `<div class="timer" data-since="${s.startTs + n(s.pausedMs)}">0:00</div>`}
+    <div class="grid3">${kpi('Earned', money(m.pay))}${kpi(spark ? 'Trips' : 'Start odo', spark ? m.orders.length : num(s.startOdo || 0, 0))}${kpi('Est. miles', num(m.miles, 0))}</div>
+    <div class="row" style="margin-top:10px"><button class="${paused ? 'primary' : 'ghost'} grow" data-act="${paused ? 'resume' : 'pause'}">${paused ? 'Resume shift' : 'Pause'}</button></div></div>
+  <div class="card" data-act="goals" style="cursor:pointer">${progress('Today, all shifts', t.pay, dayGoal(today))}${s.goal ? `<div class="muted small">This shift's goal ${money(s.goal)} · earned ${money(m.pay)}</div>` : ''}</div>
   ${body}
   <div class="grid2" style="margin-top:14px"><button class="primary" data-act="endShift">End shift</button><button class="danger" data-act="discardShift">Discard</button></div>`;
 }
@@ -92,20 +132,20 @@ function homeActive(s) {
 function orderItem(x, D) {
   const r = D.orders.find(q => q.o.id === x.id); const p = D.pById[x.placeId];
   return `<div class="item" data-act="orderEdit" data-id="${x.id}"><div class="main"><div class="t">${esc(p?.label || 'Unknown store')} ${x.status === 'cancelled' ? '<span class="pill badp">cancelled</span>' : ''}</div>
-    <div class="s">${esc(C.ORDER_TYPES[x.type] || x.type)}${has(x.items) ? ` · ${x.items} items` : ''}${has(x.stops) ? ` · ${x.stops} stops` : ''} · ${dur(r?.minutes)}${r ? ` · ${r.exact ? '' : '~'}${num(r.miles, 1)} mi` : ''}</div></div>
+    <div class="s">${esc(C.ORDER_TYPES[x.type] || x.type)}${has(x.items) ? ` · ${x.items} items` : ''}${has(x.stops) ? ` · ${x.stops} stops` : ''} · ${dur(r?.minutes)}${(() => { const tt = C.orderTimes(x); return (tt.shop != null ? ` · store ${dur(tt.shop)}` : '') + (tt.unload != null ? ` · unload ${dur(tt.unload)}` : ''); })()}${r ? ` · ${r.exact ? '' : '~'}${num(r.miles, 1)} mi` : ''}</div></div>
     <div class="right"><div class="t">${money(C.orderPay(x))}</div><div class="s ${r ? netCls(r.net) : ''}">net ${money(r?.net || 0)}</div></div></div>`;
 }
 
 function orderPanel(o) {
   const ph = o.phase || 'toStore'; const p = S.places.find(q => q.id === o.placeId);
-  const since = ph === 'toStore' ? o.arriveTs : ph === 'shop' ? o.shopStartTs : o.shopEndTs;
-  const lbl = { toStore: 'Driving to store', shop: o.type === 'pickup' ? 'Waiting for order' : o.type === 'return' ? 'At store (return)' : 'Shopping', drive: 'Delivering' }[ph];
-  const next = { toStore: 'Arrived at store', shop: o.type === 'pickup' ? 'Got the order — start driving' : 'Done — start driving', drive: 'Delivered — finish' }[ph];
-  const step = i => ['toStore', 'shop', 'drive'].indexOf(ph) >= i ? 'on' : '';
+  const since = ph === 'toStore' ? o.arriveTs : ph === 'shop' ? o.shopStartTs : ph === 'drive' ? o.shopEndTs : o.arriveCustTs;
+  const lbl = { toStore: 'Driving to store', shop: o.type === 'pickup' ? 'Waiting for / loading the order' : o.type === 'return' ? 'At store (return)' : 'Shopping and loading', drive: 'Delivering', unload: 'Unloading at the customer' }[ph];
+  const next = { toStore: 'Arrived at store', shop: o.type === 'pickup' ? 'Loaded — start driving' : 'Loaded — start driving', drive: 'Arrived at customer', unload: 'Unloaded — finish' }[ph];
+  const step = i => ['toStore', 'shop', 'drive', 'unload'].indexOf(ph) >= i ? 'on' : '';
   return `<div class="card"><div class="row between"><div><div class="t" style="font-weight:650">${esc(p?.label || 'Unknown store')}</div>
     <div class="muted small">${esc(C.ORDER_TYPES[o.type])}${has(o.items) ? ` · ${o.items} items` : ''}${has(o.stops) ? ` · ${o.stops} stops` : ''}${o.tripNo ? ` · #${esc(o.tripNo)}` : ''}</div></div>
     <div class="right"><div style="font-weight:650">${money(C.orderPay(o))}</div><div class="muted small">${has(o.estMins) ? 'Spark est ' + o.estMins + 'm' : ''}</div></div></div>
-    <div class="steps"><i class="${step(0)}"></i><i class="${step(1)}"></i><i class="${step(2)}"></i></div>
+    <div class="steps"><i class="${step(0)}"></i><i class="${step(1)}"></i><i class="${step(2)}"></i><i class="${step(3)}"></i></div>
     <div class="muted small" style="text-align:center">${lbl}</div><div class="timer" data-since="${since}">0:00</div>
     <button class="primary big" data-act="orderNext">${next}</button>
     <div class="row" style="margin-top:10px"><button class="${o.idleSince ? 'primary' : 'ghost'} grow sm" data-act="idle">${o.idleSince ? 'Engine running: <span data-since="' + o.idleSince + '">0:00</span> (tap to stop)' : 'Engine running while parked?'}</button></div>
@@ -118,13 +158,15 @@ function startSheet(p, ex) {
   const fields = [
     { k: 'vehicleId', label: 'Vehicle', t: 'select', opts: vehOpts() },
     { k: 'startOdo', label: 'Start odometer', t: 'number', hint: '(from the dash)' },
+    { k: 'startGal', label: 'Gallons in tank now (computer)', t: 'number', hint: '(so you do not have to remember at the end)' },
     { k: 'startTs', label: 'Start time', t: 'dt' },
+    { k: 'goal', label: 'Goal for this shift', t: 'number', hint: '(optional)' },
   ];
   if (p === 'amazon') fields.push({ k: 'station', label: 'Station / warehouse', t: 'list', opts: S.settings.stations }, { k: 'schedHrs', label: 'Block hours', t: 'number' }, { k: 'expectedPay', label: 'Block pay', t: 'number' });
-  formSheet({ title: `Start ${C.PLATFORMS[p]}`, saveLabel: 'Start', fields, vals: { vehicleId: v.id, startOdo: v.odometer, startTs: Date.now(), schedHrs: ex ? ex.schedHrs : (p === 'amazon' ? 4 : null), station: ex?.station, expectedPay: ex?.expectedPay },
+  formSheet({ title: `Start ${C.PLATFORMS[p]}`, saveLabel: 'Start', fields, vals: { vehicleId: v.id, startOdo: v.odometer, startGal: ex?.startGal, goal: ex?.goal, startTs: Date.now(), schedHrs: ex ? ex.schedHrs : (p === 'amazon' ? 4 : null), station: ex?.station, expectedPay: ex?.expectedPay },
     onSave: async o => {
       const vv = veh(o.vehicleId); S.settings.activeVehicle = vv.id; await saveSettings();
-      const rec = { platform: p, vehicleId: vv.id, startTs: o.startTs || Date.now(), date: C.ymd(o.startTs || Date.now()), startOdo: o.startOdo, status: 'completed', active: true, station: o.station || '', schedHrs: o.schedHrs, expectedPay: o.expectedPay };
+      const rec = { platform: p, vehicleId: vv.id, startTs: o.startTs || Date.now(), date: C.ymd(o.startTs || Date.now()), startOdo: o.startOdo, status: 'completed', active: true, station: o.station || '', schedHrs: o.schedHrs, expectedPay: o.expectedPay, startGal: o.startGal, goal: o.goal };
       await put('shifts', ex ? Object.assign(ex, rec, { schedTs: ex.startTs }) : rec);
     }, after: render });
 }
@@ -138,6 +180,7 @@ function endSheet(s) {
     onSave: async o => {
       if (has(o.endOdo) && has(s.startOdo) && o.endOdo < s.startOdo) throw new Error('End odometer is lower than start');
       const open = activeOrder(); if (open && open.shiftId === s.id) { open.status = 'cancelled'; open.doneTs = Date.now(); await put('orders', open); }
+      if (s.pauseTs) { s.pausedMs = n(s.pausedMs) + ((o.endTs || Date.now()) - s.pauseTs); s.pauseTs = null; }
       Object.assign(s, o, { active: false, endTs: o.endTs || Date.now() }); await put('shifts', s); await bump(veh(s.vehicleId), o.endOdo);
     }, after: () => { toast('Shift saved'); render(); } });
 }
@@ -203,6 +246,7 @@ async function orderNext() {
   const o = activeOrder(); if (!o) return; const now = Date.now();
   if (o.phase === 'toStore') { o.phase = 'shop'; o.shopStartTs = now; }
   else if (o.phase === 'shop') { await closeIdle(o, now); o.phase = 'drive'; o.shopEndTs = now; o.driveStartTs = now; }
+  else if (o.phase === 'drive') { o.phase = 'unload'; o.arriveCustTs = now; }
   else return finishSheet(o);
   await put('orders', o); render();
 }
@@ -261,7 +305,7 @@ function scheduleSheet(s, preset) {
   const when = new Date(); when.setDate(when.getDate() + 1); when.setHours(6, 0, 0, 0);
   const vals = s ? { ...s, applyFuture: 'one' } : { platform: 'amazon', vehicleId: S.settings.activeVehicle, startTs: when.getTime(), schedHrs: lastA?.schedHrs || 4, expectedPay: lastA ? (lastA.expectedPay || lastA.pay) : null, station: lastA?.station || '', repeat: 'none', repeatWeeks: 4, ...preset };
   const fields = [{ k: 'platform', label: 'Platform', t: 'select', opts: Object.entries(C.PLATFORMS) }, { k: 'startTs', label: 'Starts', t: 'dt', req: true }, { k: 'schedHrs', label: 'Hours', t: 'number' },
-    { k: 'expectedPay', label: 'Block pay / expected pay', t: 'number' }, { k: 'station', label: 'Station / warehouse / store', t: 'list', opts: stationOpts() }, { k: 'vehicleId', label: 'Vehicle', t: 'select', opts: vehOpts() }, { k: 'notes', label: 'Notes', t: 'text' }];
+    { k: 'expectedPay', label: 'Block pay / expected pay', t: 'number' }, { k: 'goal', label: 'Goal for this shift', t: 'number', hint: '(optional — separate from block pay)' }, { k: 'station', label: 'Station / warehouse / store', t: 'list', opts: stationOpts() }, { k: 'vehicleId', label: 'Vehicle', t: 'select', opts: vehOpts() }, { k: 'notes', label: 'Notes', t: 'text' }];
   const series = s && s.recurId ? S.shifts.filter(x => x.recurId === s.recurId && x.status === 'scheduled' && x.startTs > s.startTs) : [];
   if (!s) fields.push({ sep: 'Repeat' }, { k: 'repeat', label: 'Repeat', t: 'select', opts: [['none', 'Does not repeat'], ['daily', 'Every day'], ['weekdays', 'Weekdays (Mon–Fri)'], ['weekly', 'Weekly, same weekday']] }, { k: 'repeatWeeks', label: 'Schedule ahead (weeks)', t: 'number', hint: '(creates the shifts now; you can edit or delete any one)' });
   else if (series.length) fields.push({ sep: 'Repeating shift' }, { k: 'applyFuture', label: `Apply to`, t: 'select', opts: [['one', 'This shift only'], ['future', `This and the ${series.length} later ones in the series`]], hint: '(also used by Delete)' });
@@ -274,7 +318,7 @@ function scheduleSheet(s, preset) {
       await put('shifts', rec); lastBase = rec;
       if (s && applyFuture === 'future') {
         const t0 = new Date(o.startTs);
-        for (const x of series) { const d = new Date(x.startTs); d.setHours(t0.getHours(), t0.getMinutes(), 0, 0); Object.assign(x, { platform: o.platform, schedHrs: o.schedHrs, expectedPay: o.expectedPay, station: o.station, vehicleId: o.vehicleId, startTs: d.getTime(), date: C.ymd(d.getTime()) }); await put('shifts', x); }
+        for (const x of series) { const d = new Date(x.startTs); d.setHours(t0.getHours(), t0.getMinutes(), 0, 0); Object.assign(x, { platform: o.platform, schedHrs: o.schedHrs, expectedPay: o.expectedPay, goal: o.goal, station: o.station, vehicleId: o.vehicleId, startTs: d.getTime(), date: C.ymd(d.getTime()) }); await put('shifts', x); }
       }
       if (!s && repeat && repeat !== 'none') {
         const weeks = Math.min(26, Math.max(1, Math.round(n(repeatWeeks) || 4))); const start = new Date(o.startTs); let made = 0;
@@ -288,7 +332,7 @@ function scheduleSheet(s, preset) {
       }
     },
     onDelete: s ? async () => { const fut = document.querySelector('#frm [name="applyFuture"]'); if (fut && fut.value === 'future') for (const x of series) await del('shifts', x.id); await del('shifts', s.id); } : null,
-    after: render, another: s ? null : () => scheduleSheet(null, { platform: lastBase.platform, station: lastBase.station, expectedPay: lastBase.expectedPay, schedHrs: lastBase.schedHrs, vehicleId: lastBase.vehicleId, startTs: lastBase.startTs + 864e5 }) });
+    after: render, another: s ? null : () => scheduleSheet(null, { platform: lastBase.platform, station: lastBase.station, expectedPay: lastBase.expectedPay, goal: lastBase.goal, schedHrs: lastBase.schedHrs, vehicleId: lastBase.vehicleId, startTs: lastBase.startTs + 864e5 }) });
 }
 function resolveSheet(s) {
   formSheet({ title: 'What happened?', saveLabel: 'Save', vals: { status: s.platform === 'amazon' ? 'amz_cancel_paid' : 'cancel_me', expectedPay: s.expectedPay, notes: s.notes },
@@ -313,20 +357,27 @@ function shiftFields(missed) {
   return [
     { k: 'date', label: 'Date', t: 'date', req: true }, { k: 'platform', label: 'Platform', t: 'select', opts: Object.entries(C.PLATFORMS) },
     { k: 'vehicleId', label: 'Vehicle', t: 'select', opts: vehOpts() }, { k: 'status', label: 'Status', t: 'select', opts: Object.entries(C.STATUS) },
-    { k: 'startTs', label: 'Start', t: 'dt' }, { k: 'endTs', label: 'End', t: 'dt' },
+    { k: 'startTime', label: 'Start time', t: 'time' }, { k: 'endTime', label: 'End time', t: 'time', hint: '(earlier than start = ends after midnight)' },
     { k: 'startOdo', label: 'Start odometer', t: 'number' }, { k: 'endOdo', label: 'End odometer', t: 'number' },
     { sep: 'Pay', hint: 'For Spark shifts with logged trips, pay comes from the trips.' },
     { k: 'pay', label: 'Pay / fares', t: 'number' }, { k: 'tips', label: 'Tips', t: 'number' }, { k: 'promo', label: 'Promotions / extra', t: 'number' }, { k: 'ordersCount', label: 'Number of orders', t: 'number' },
     { sep: 'If no start/end times or odometer' }, { k: 'hours', label: 'Hours worked', t: 'number' }, { k: 'miles', label: 'Miles', t: 'number' },
     { sep: 'Details' }, { k: 'station', label: 'Station / warehouse / store', t: 'list', opts: stationOpts() }, { k: 'zone', label: 'Area', t: 'list', opts: S.settings.zones },
     { k: 'schedHrs', label: 'Scheduled hours', t: 'number' }, { k: 'expectedPay', label: 'Expected / block pay', t: 'number' }, { k: 'stops', label: 'Stops', t: 'number' }, { k: 'packages', label: 'Packages', t: 'number' },
-    { k: 'deadheadMiles', label: 'Deadhead miles (included in tracked miles)', t: 'number' }, { k: 'idleHrs', label: 'Idle hours', t: 'number' }, { k: 'startGal', label: 'Gallons at start (computer)', t: 'number' }, { k: 'endGal', label: 'Gallons at end (computer)', t: 'number' }, { k: 'notes', label: 'Notes', t: 'area', rows: 2 }];
+    { k: 'deadheadMiles', label: 'Deadhead miles (included in tracked miles)', t: 'number' }, { k: 'idleHrs', label: 'Idle hours', t: 'number' }, { k: 'loadMin', label: 'Loading time (minutes)', t: 'number' }, { k: 'goal', label: 'Goal for this shift', t: 'number' }, { k: 'startGal', label: 'Gallons at start (computer)', t: 'number' }, { k: 'endGal', label: 'Gallons at end (computer)', t: 'number' }, { k: 'notes', label: 'Notes', t: 'area', rows: 2 }];
 }
 function shiftSheet(s, missed) {
   const isNew = !s;
-  const vals = s ? { ...s } : missed ? { platform: 'amazon', status: 'cancel_me', startTs: Date.now(), vehicleId: S.settings.activeVehicle } : { date: C.ymd(Date.now()), platform: 'spark', vehicleId: S.settings.activeVehicle, status: 'completed' };
+  const hhmm = ts => (ts ? new Date(ts).toTimeString().slice(0, 5) : '');
+  const vals = s ? { ...s, startTime: hhmm(s.startTs), endTime: hhmm(s.endTs) } : missed ? { platform: 'amazon', status: 'cancel_me', startTs: Date.now(), vehicleId: S.settings.activeVehicle } : { date: C.ymd(Date.now()), platform: 'spark', vehicleId: S.settings.activeVehicle, status: 'completed' };
   formSheet({ title: isNew ? (missed ? 'Missed / cancelled shift' : 'Add past shift') : 'Edit shift', fields: shiftFields(missed && isNew), vals,
     onSave: async o => {
+      if ('startTime' in o) { // one date for the shift; times are just times
+        const at = (d, t, plus) => { if (!d || !t) return null; const [y, m, dd] = d.split('-').map(Number), [h, mi] = t.split(':').map(Number); return new Date(y, m - 1, dd + plus, h, mi).getTime(); };
+        o.startTs = at(o.date, o.startTime, 0); o.endTs = at(o.date, o.endTime, o.startTime && o.endTime && o.endTime < o.startTime ? 1 : 0);
+        if (o.startTs && o.endTs && o.endTs < o.startTs) o.endTs = at(o.date, o.endTime, 1);
+        delete o.startTime; delete o.endTime;
+      }
       const oldVeh = s && s.vehicleId;
       const rec = Object.assign(s || { active: false }, o); rec.unreviewed = false;
       if (oldVeh && rec.vehicleId !== oldVeh) delete rec.cpmUsed; // imported rate belongs to the old vehicle
@@ -339,8 +390,8 @@ function shiftSheet(s, missed) {
 function shiftDetail(id) {
   const D = C.derive(); const m = D.shifts.find(x => x.s.id === id); if (!m) return; const s = m.s;
   infoSheet(`<h2>${pill(s.platform)} ${fmtDay(m.date)}</h2><div class="muted small">${esc(m.v?.name || '')} · ${esc(C.STATUS[m.status])}${s.startTs ? ` · ${fmtTime(s.startTs)}–${fmtTime(s.endTs)}` : ''}</div>
-    <div class="grid3" style="margin-top:12px">${kpi('Gross', money(m.pay))}${kpi('Vehicle cost', money(m.cost))}${kpi('Net', money(m.net), netCls(m.net))}${kpi('Hours', num(m.hours))}${kpi('Miles', num(m.miles))}${kpi('Net / hr', m.hours ? money(m.net / m.hours) : '–')}</div>
-    ${m.done ? `<p class="muted small" style="margin:10px 0 0">Tracked miles ${num(m.miles, 1)}${m.deadhead ? ` (includes ${num(m.deadhead, 1)} deadhead)` : ''}${m.mpgUsed ? ` · ${num(m.mpgUsed, 1)} mpg · ≈${num(m.gallons, 1)} gal` : ''}${m.orders.length && s.platform === 'spark' ? `<br>Shift ${num(m.hours, 2)} h, of which in trips ${num(C.sum(D.orders.filter(r => r.shift.s.id === s.id && !r.cancelled), r => r.minutes || 0) / 60, 2)} h · run miles total ${num(C.sum(D.orders.filter(r => r.shift.s.id === s.id), r => r.miles), 1)}` : ''}</p>` : ''}
+    <div class="grid3" style="margin-top:12px">${kpi('Gross', money(m.pay))}${kpi('Vehicle cost', money(m.cost))}${kpi('Net', money(m.net), netCls(m.net))}${kpi('Hours', num(m.hours))}${kpi('Miles', num(m.miles))}${kpi('Net / hr', m.hours ? money(m.net / m.hours) : '–')}${m.done ? kpi('Pay / mile', m.perMile != null ? money(m.perMile) : '–') + kpi('Net / mile', m.netPerMile != null ? money(m.netPerMile) : '–') : ''}${m.loadMin ? kpi('Loading', num(m.loadMin, 0) + ' min') : ''}</div>
+    ${m.done ? `<p class="muted small" style="margin:10px 0 0">Tracked miles ${num(m.miles, 1)}${m.deadhead ? ` (includes ${num(m.deadhead, 1)} deadhead)` : ''}${m.pausedMin >= 1 ? ` · paused ${num(m.pausedMin, 0)} min${n(s.pauseMiles) ? `, ${num(s.pauseMiles, 1)} personal mi` : ''}` : ''}${m.mpgUsed ? ` · ${num(m.mpgUsed, 1)} mpg · ≈${num(m.gallons, 1)} gal` : ''}${m.orders.length && s.platform === 'spark' ? `<br>Shift ${num(m.hours, 2)} h, of which in trips ${num(C.sum(D.orders.filter(r => r.shift.s.id === s.id && !r.cancelled), r => r.minutes || 0) / 60, 2)} h · run miles total ${num(C.sum(D.orders.filter(r => r.shift.s.id === s.id), r => r.miles), 1)}` : ''}</p>` : ''}
     ${m.cpmMissing && m.done ? '<p class="warn small">This vehicle has no cost per mile yet, so vehicle cost shows $0.</p>' : ''}
     ${m.isLost ? `<p class="small bad">Pay lost: ${money(m.lost)}</p>` : ''}${s.notes ? `<p class="small">${esc(s.notes)}</p>` : ''}
     ${m.orders.length ? `<h3 style="margin-top:14px">Trips</h3><div class="list">${m.orders.map(x => orderItem(x, D)).join('')}</div>` : ''}`,
@@ -353,11 +404,13 @@ function viewHistory() {
   const core = ['spark', 'amazon', 'uber', 'dd'];
   let rows = f === 'scheduled' ? D.shifts.filter(m => m.status === 'scheduled').sort((a, b) => (a.s.startTs || 0) - (b.s.startTs || 0))
     : D.shifts.filter(m => m.status !== 'scheduled' && (f === 'all' || (f === 'missed' ? (m.isLost || m.paidCancel) : f === 'uber' ? (m.s.platform === 'uber' || m.s.platform === 'dd') : f === 'other' ? !core.includes(m.s.platform) : m.s.platform === f)));
+  if (ui.sort === 'permile') rows = rows.filter(m => m.perMile != null).sort((p, q) => q.perMile - p.perMile); else if (ui.sort === 'nethr') rows = rows.filter(m => m.done && m.hours > 0).sort((p, q) => q.net / q.hours - p.net / p.hours);
   const total = rows.length; rows = rows.slice(0, ui.histN);
   const seg = [['all', 'All'], ['spark', 'Spark'], ['amazon', 'Amazon'], ['uber', 'Uber/DD'], ['other', 'Other'], ['missed', 'Missed'], ['scheduled', 'Scheduled']];
   return `<h1>History</h1><div class="seg">${seg.map(([k, l]) => `<button data-act="histF" data-k="${k === 'uber' ? 'uber' : k}" class="${f === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+  <label class="f" style="margin:8px 0">Sort<select data-change="hsort"><option value="date" ${ui.sort === 'date' ? 'selected' : ''}>Newest first</option><option value="permile" ${ui.sort === 'permile' ? 'selected' : ''}>Best pay per mile</option><option value="nethr" ${ui.sort === 'nethr' ? 'selected' : ''}>Best net per hour</option></select></label>
   <div class="card list">${rows.length ? rows.map(m => `<div class="item" data-act="shiftOpen" data-id="${m.s.id}"><div class="main"><div class="t">${fmtDay(m.date)} ${pill(m.s.platform)}${m.s.active ? ' <span class="pill warnp">active</span>' : ''}${m.status !== 'completed' ? ` <span class="pill ${m.isLost ? 'badp' : 'warnp'}">${esc(C.STATUS[m.status])}</span>` : ''}${m.s.unreviewed ? ' <span class="pill warnp">review</span>' : ''}</div>
-    <div class="s">${esc(m.v?.name || '')} · ${num(m.hours)} h · ${num(m.miles, 0)} mi${m.orders.length ? ` · ${m.orders.length} trips` : ''}</div></div>
+    <div class="s">${esc(m.v?.name || '')} · ${num(m.hours)} h · ${num(m.miles, 0)} mi${m.perMile != null ? ` · ${money(m.perMile)}/mi` : ''}${m.orders.length ? ` · ${m.orders.length} trips` : ''}</div></div>
     <div class="right"><div class="t">${m.status === 'scheduled' ? `<span class="muted">${m.s.expectedPay ? money(m.s.expectedPay) : ''}</span>` : m.isLost ? (m.s.unreviewed || !m.lost ? '<span class="muted">–</span>' : '<span class="bad">-' + money(m.lost) + '</span>') : money(m.pay)}</div>${m.done ? `<div class="s ${netCls(m.net)}">net ${money(m.net)}</div>` : ''}</div></div>`).join('') : '<div class="muted">Nothing here yet.</div>'}</div>
   ${total > rows.length ? `<button class="ghost" style="width:100%" data-act="histMore">Show more (${total - rows.length})</button>` : ''}`;
 }
@@ -377,6 +430,7 @@ function viewStats() {
     body = `<div class="grid3">${kpi('Net', money(t.net), netCls(t.net))}${kpi('Gross', money(t.pay))}${kpi('Vehicle cost', money(t.cost))}${kpi('Hours', num(t.hours))}${kpi('Net / hr', hr(t.netHr))}${kpi('Gross / mile', t.perMile != null ? money(t.perMile) : '–')}${kpi('Miles', num(t.miles, 0))}${kpi('Shifts', t.n)}${kpi('Net / shift', t.perShift != null ? money(t.perShift) : '–')}</div>
     ${paidN ? `<p class="muted small">Includes ${paidN} paid cancellation${paidN > 1 ? 's' : ''}${S.settings.countCancelPaid ? ` counted as ${S.settings.cancelPaidHours} hr each (change in More).` : ' with no hours counted.'}</p>` : ''}
     ${sh.some(m => m.cpmMissing && m.done) ? '<p class="warn small">Some shifts use a vehicle with no cost per mile set — their vehicle cost shows $0.</p>' : ''}
+    ${(() => { const am = sh.filter(m => m.s.platform === 'amazon' && m.done && m.loadMin); if (!am.length) return ''; const lm = C.sum(am, m => m.loadMin) / am.length, hh = C.sum(am, m => m.hours) / am.length; return `<h2>Amazon loading</h2><div class="grid3">${kpi('Avg loading', num(lm, 0) + ' min')}${kpi('Avg shift', num(hh, 1) + ' h')}${kpi('Loading share', hh ? num(lm / 60 / hh * 100, 0) + '%' : '–')}</div><p class="muted small">From ${am.length} shifts where you timed the loading.</p>`; })()}
     <h2>By platform</h2><table><tr><th></th><th>Shifts</th><th>Net</th><th>Net/hr</th></tr>${plat.map(p => `<tr><td>${esc(p.label)}</td><td>${p.n}</td><td>${money(p.net, 0)}</td><td>${hr(p.netHr)}</td></tr>`).join('')}</table>
     <h2>Net by month</h2>${bars(months.map(x => ({ label: x.key, n: x.n, v: x.net })), v => money(v, 0), { minN: 1 })}`;
   } else if (ui.stat === 'orders') {
@@ -387,6 +441,7 @@ function viewStats() {
       const sp = sh.filter(m => m.s.platform === 'spark' && m.done); const spo = od.filter(r => r.shift.s.platform === 'spark');
       const spCard = sp.length ? `<h2>Spark totals</h2><div class="grid3">${kpi('Shift hours', num(C.sum(sp, m => m.hours)))}${kpi('Hours in trips', num(C.sum(spo.filter(r => !r.cancelled), r => r.minutes || 0) / 60))}${kpi('Shift miles', num(C.sum(sp, m => m.miles), 0))}${kpi('Run miles', num(C.sum(spo, r => r.miles), 0))}${kpi('Miles / trip', ot.n ? num(C.sum(spo.filter(r => !r.cancelled), r => r.miles) / ot.n) : '–')}${kpi('Shifts', sp.length)}</div><p class="muted small">Shift hours and miles cover the whole shift; run figures add up the individual trips. Run miles are exact when you enter the odometer at each delivery, estimated from the offers otherwise.</p>` : '';
       body = spCard + `<div class="grid3" style="margin-top:12px">${kpi('Trips', ot.n)}${kpi('Net / hr', hr(ot.netHr))}${kpi('Net / trip', ot.perOrder != null ? money(ot.perOrder) : '–')}</div>
+      ${(() => { const t2 = spo.map(r => C.orderTimes(r.o)); const avg = k => { const v = t2.map(x => x[k]).filter(x => x != null); return v.length ? C.sum(v, x => x) / v.length : null; }; const s1 = avg('shop'), s2 = avg('drive'), s3 = avg('unload'); return s1 != null || s3 != null ? `<div class="grid3" style="margin-top:12px">${kpi('Avg in store', s1 != null ? num(s1, 0) + ' min' : '–')}${kpi('Avg drive', s2 != null ? num(s2, 0) + ' min' : '–')}${kpi('Avg unload', s3 != null ? num(s3, 0) + ' min' : '–')}</div>` : ''; })()}
       <p class="muted small">Net per hour counts each trip's own time, from accepting it to delivery. Faded bars have fewer than 3 trips.</p>
       <h2>By order type</h2>${bars(hrOrd(ST.groupOrders(od, r => r.type, k => C.ORDER_TYPES[k])), hr)}
       <h2>By store</h2>${bars(hrOrd(ST.groupOrders(od, r => r.store)), hr)}
@@ -560,6 +615,17 @@ const A = {
   start: d => startSheet(d.p), schedule: () => scheduleSheet(null), schedEdit: d => scheduleSheet(S.shifts.find(s => s.id === d.id)),
   schedStart: d => { const s = S.shifts.find(x => x.id === d.id); startSheet(s.platform, s); },
   schedResolve: d => resolveSheet(S.shifts.find(x => x.id === d.id)), missed: () => shiftSheet(null, true), past: () => shiftSheet(null, false),
+  goals: goalsSheet,
+  pause: () => { const s = activeShift(), o = activeOrder(); if (o && o.shiftId === s.id) return toast('Finish or cancel the current trip first'); const v = veh(s.vehicleId);
+    formSheet({ title: 'Pause shift', saveLabel: 'Pause', note: 'Enter the odometer so any personal driving while paused is not counted as work miles. Leave blank if you are staying put.', fields: [{ k: 'odo', label: 'Odometer now', t: 'number' }], vals: { odo: '' },
+      onSave: async o2 => { s.pauseTs = Date.now(); s.pauseOdo = has(o2.odo) ? +o2.odo : null; await put('shifts', s); await bump(v, o2.odo); }, after: render }); },
+  resume: () => { const s = activeShift(), v = veh(s.vehicleId);
+    formSheet({ title: 'Resume shift', saveLabel: 'Resume', note: has(s.pauseOdo) ? `Odometer when you paused: ${num(s.pauseOdo, 0)}. The miles driven in between are marked personal.` : 'Leave blank if you did not drive.', fields: [{ k: 'odo', label: 'Odometer now', t: 'number' }], vals: { odo: '' },
+      onSave: async o2 => { const now = Date.now(); s.pausedMs = n(s.pausedMs) + (now - s.pauseTs);
+        if (has(o2.odo) && has(s.pauseOdo) && +o2.odo >= s.pauseOdo) s.pauseMiles = n(s.pauseMiles) + (+o2.odo - s.pauseOdo);
+        s.pauseTs = null; s.pauseOdo = null; await put('shifts', s); await bump(v, o2.odo); }, after: render }); },
+  loadStart: async () => { const s = activeShift(); s.loadStartTs = Date.now(); await put('shifts', s); render(); },
+  loadDone: async () => { const s = activeShift(); s.loadEndTs = Date.now(); s.loadMin = (s.loadEndTs - s.loadStartTs) / 6e4; await put('shifts', s); render(); },
   endShift: () => endSheet(activeShift()),
   discardShift: () => infoSheet('<h2>Discard this shift?</h2><p class="muted">The shift and its trips are removed.</p>', [{ label: 'Discard', cls: 'danger', run: async () => { const s = activeShift(); for (const o of S.orders.filter(x => x.shiftId === s.id)) await del('orders', o.id); await del('shifts', s.id); closeSheet(); render(); } }]),
   newOrder: newOrderSheet, orderNext,
@@ -579,10 +645,20 @@ document.addEventListener('change', async e => {
   const el = e.target; const k = el.dataset.change; if (el.id === 'restoreInput') { if (el.files[0]) doRestore(el.files[0]); el.value = ''; return; } if (!k) return;
   if (k === 'setVeh') { S.settings.activeVehicle = el.value; await saveSettings(); render(); }
   else if (k.startsWith('stat_')) { ui[k.slice(5)] = el.value; render(); }
+  else if (k === 'hsort') { ui.sort = el.value; render(); }
   else if (k === 'exYear') { ui.exYear = el.value; render(); } else if (k === 'share') { ui.share = el.checked; }
 });
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; if (tab === 'more') render(); });
 
+// Android back key: close an open sheet first, then go back to Today, then exit on a second press
+let lastExit = 0;
+try { history.replaceState({ base: 1 }, ''); history.pushState({ app: 1 }, ''); } catch (e) {}
+window.addEventListener('popstate', () => {
+  const keep = () => { try { history.pushState({ app: 1 }, ''); } catch (e) {} };
+  if (sheetOpen()) { closeSheet(); keep(); return; }
+  if (tab !== 'home') { tab = 'home'; render(); keep(); return; }
+  if (Date.now() - lastExit > 2000) { lastExit = Date.now(); toast('Press back again to exit'); keep(); }
+});
 (async () => {
   await init(); render();
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => {});

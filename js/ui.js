@@ -13,6 +13,7 @@ export function openSheet(html, mount) {
   const ov = root.firstElementChild; ov.addEventListener('mousedown', e => { if (e.target === ov) closeSheet(); });
   if (mount) mount(ov.firstElementChild);
 }
+export const sheetOpen = () => !!$('#sheetRoot').innerHTML;
 export function closeSheet() { $('#sheetRoot').innerHTML = ''; if (onClose) { onClose(); onClose = null; } }
 
 function fld(f, v) {
@@ -27,6 +28,7 @@ function fld(f, v) {
     case 'select': return `<label class="f">${esc(f.label)}${hint}<select ${nm}>${f.opts.map(([k, l]) => `<option value="${esc(k)}" ${String(k) === String(val) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>`;
     case 'number': return `<label class="f">${esc(f.label)}${hint}<input ${nm} type="number" inputmode="decimal" step="any" value="${esc(val)}"${ph}></label>`;
     case 'dt': return `<label class="f">${esc(f.label)}${hint}<input ${nm} type="datetime-local" value="${esc(val)}"></label>`;
+    case 'time': return `<label class="f">${esc(f.label)}${hint}<input ${nm} type="time" value="${esc(val)}"></label>`;
     case 'date': return `<label class="f">${esc(f.label)}${hint}<input ${nm} type="date" value="${esc(val)}"></label>`;
     case 'area': return `<label class="f">${esc(f.label)}${hint}<textarea ${nm} rows="${f.rows || 3}"${ph}>${esc(val)}</textarea></label>`;
     case 'list': return `<label class="f">${esc(f.label)}${hint}<input ${nm} list="dl_${f.k}" value="${esc(val)}"${ph}><datalist id="dl_${f.k}">${(f.opts || []).map(o => `<option value="${esc(o)}">`).join('')}</datalist></label>`;

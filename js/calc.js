@@ -33,7 +33,8 @@ export function orderTimes(o) {
   const shopEnd = o.shopEndTs || o.driveStartTs || o.doneTs;
   return {
     shop: mins(o.shopStartTs, shopEnd),
-    drive: mins(o.driveStartTs, o.doneTs),
+    drive: mins(o.driveStartTs, o.arriveCustTs || o.doneTs),
+    unload: o.arriveCustTs ? mins(o.arriveCustTs, o.doneTs) : null,
     total: mins(o.arriveTs, o.doneTs) ?? (has(o.minutes) ? +o.minutes : null),
   };
 }
@@ -95,12 +96,13 @@ export function derive() {
     const endTs = s.endTs || (s.active ? now : null);
 
     const pay = done ? (orders.length ? sum(orders, orderPay) : n(s.pay) + n(s.tips) + n(s.promo)) : paidCancel ? (n(s.pay) || n(s.expectedPay)) : 0;
-    const spanHrs = s.startTs && endTs ? (endTs - s.startTs) / 36e5 : n(s.hours);
+    const pausedMs = n(s.pausedMs) + (s.pauseTs && endTs ? Math.max(0, endTs - s.pauseTs) : 0);
+    const spanHrs = s.startTs && endTs ? Math.max(0, endTs - s.startTs - pausedMs) / 36e5 : n(s.hours);
     const hours = done ? spanHrs : paidCancel ? (set.countCancelPaid ? n(set.cancelPaidHours) : 0) : 0;
 
     const odoMiles = has(s.startOdo) && has(s.endOdo) && s.endOdo >= s.startOdo ? s.endOdo - s.startOdo : null;
     const estMiles = sum(orders, o => (has(o.miles) ? o.miles : n(o.estMiles)));
-    const miles = done ? (odoMiles ?? (estMiles || n(s.miles))) : 0;
+    const miles = done ? (odoMiles != null ? Math.max(0, odoMiles - n(s.pauseMiles)) : (estMiles || n(s.miles))) : 0;
 
     const idleHrs = done ? n(s.idleHrs) + sum(orders, o => n(o.idleMin)) / 60 : 0;
     const price = priceFor(s.vehicleId, s.endTs || s.startTs || now);
@@ -116,7 +118,7 @@ export function derive() {
     }
     const date = s.date || ymd(s.startTs || now);
     const deadhead = done ? n(s.deadheadMiles) : 0;
-    const m = { s, v, status, orders, pay, hours, miles, odoMiles, deadhead, tankId, mpgUsed, idleHrs, price, cost, net: pay - cost, gallons, gasCost: gallons * price, date,
+    const m = { s, v, status, orders, pay, hours, miles, odoMiles, deadhead, tankId, mpgUsed, idleHrs, price, cost, net: pay - cost, perMile: done && miles > 0 ? pay / miles : null, netPerMile: done && miles > 0 ? (pay - cost) / miles : null, loadMin: n(s.loadMin) || null, pausedMin: pausedMs / 6e4, gallons, gasCost: gallons * price, date,
       lost: LOST.has(status) && !s.unreviewed ? n(s.expectedPay) : 0, isLost: LOST.has(status), paidCancel, done, cpmMissing: !!v && !n(v.cpm) && !cpmOk };
 
     // per-order rows: scale estimated miles to the shift's odometer miles when we have it
